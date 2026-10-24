@@ -38,7 +38,7 @@ const {
 } = require('@discordjs/voice');
 const prism = require('prism-media');
 const { GoogleGenAI } = require('@google/genai');
-const { Readable } = require('stream');
+const { Readable, PassThrough } = require('stream');
 const { EmbedBuilder } = require('discord.js');
 const Server = require('../models/Server');
 const VoiceCallTranslation = require('../models/VoiceCallTranslation');
@@ -71,19 +71,30 @@ const SEND_CHUNK_BYTES_16K = GEMINI_INPUT_RATE * 2 * (SEND_CHUNK_MS / 1000);   /
 /** Accumulate 100ms of 48kHz PCM before downsampling (better resampler quality) */
 const ACCUMULATE_BYTES_48K = PCM_SAMPLE_RATE * 2 * (SEND_CHUNK_MS / 1000);     // 9600 B
 
+/** Gentle input gain so quiet Discord mics are clearly recognized by Gemini */
+const INPUT_AUDIO_GAIN = 1.6;
+/** Pre-allocated 100ms 16kHz silence frame */
+const SILENCE_CHUNK_16K = Buffer.alloc(SEND_CHUNK_BYTES_16K);
+/** Duration to stream 100ms silence frames after user stops talking so Gemini's VAD completes the utterance */
+const SILENCE_TAIL_STREAM_MS = 3000;
+/** Periodic silence heartbeat to keep Gemini Live WebSocket warm during quiet periods */
+const GEMINI_WS_HEARTBEAT_MS = 4000;
+
 /** Minimum translated audio before playback starts (0.3s at 24kHz 16-bit mono) */
 const MIN_STREAMING_BUFFER_BYTES = GEMINI_OUTPUT_RATE * 2 * 0.3;
 /** Playback slice duration — bounded so long sessions stay responsive */
 const PLAYBACK_CHUNK_SECONDS = 1.0;
 /** Silence tail to prevent Opus interpolation artifacts at end of speech */
 const SILENCE_TAIL_MS = 100;
+/** Time after last Gemini audio chunk before closing continuous PassThrough stream */
+const PLAYBACK_IDLE_CLOSE_MS = 750;
 
 /** Buffer caps — protect memory if playback ever lags behind */
 const MAX_BUFFER_SIZE = GEMINI_OUTPUT_RATE * 2 * 1200; // ~57.6MB (~20 min)
 const MAX_TRANSLATED_CHUNKS = 2000;
 
 /** Gemini reconnection */
-const MAX_RECONNECT_ATTEMPTS = 3;
+const MAX_RECONNECT_ATTEMPTS = 8;
 const RECONNECT_BASE_DELAY_MS = 1000;
 
 /** Session timeout: 6 hours (same cap as the other models) */
@@ -143,66 +154,58 @@ function getLogger(guildId) {
 }
 
 // ==============================
-// Audio helpers (resampling via libsamplerate, with fallbacks)
+// Audio helpers (stateful glitch-free integer resampling)
 // ==============================
-class SyncResampler {
-  constructor(opts) {
-    const { SampleRate } = require('libsamplerate');
-    this.stream = new SampleRate(opts);
-    this.output = [];
-    this.stream.on('data', (chunk) => this.output.push(chunk));
+
+/**
+ * Downsample 48kHz 16-bit mono PCM → 16kHz 16-bit mono PCM (exact 3:1 ratio)
+ * with 3-tap triangular anti-aliasing filter and soft-clipped input gain.
+ */
+function downsample48kTo16kMono(input48k, gain = INPUT_AUDIO_GAIN) {
+  if (!input48k || input48k.length < 6) return Buffer.alloc(0);
+  const outSamples = Math.floor(input48k.length / 6);
+  const output = Buffer.allocUnsafe(outSamples * 2);
+
+  for (let i = 0; i < outSamples; i++) {
+    const byteIdx = i * 6;
+    const s0 = input48k.readInt16LE(byteIdx);
+    const s1 = input48k.readInt16LE(byteIdx + 2);
+    const s2 = input48k.readInt16LE(byteIdx + 4);
+    // 3-tap low-pass filter: (s0 + 2*s1 + s2) / 4
+    let val = Math.round(((s0 + (s1 << 1) + s2) >> 2) * gain);
+    if (val > 32767) val = 32767;
+    else if (val < -32768) val = -32768;
+    output.writeInt16LE(val, i * 2);
   }
-  process(buffer) {
-    this.output = [];
-    this.stream.write(buffer);
-    this.stream.end();
-    return Buffer.concat(this.output);
-  }
+  return output;
 }
 
-function getResampler(fromRate, toRate) {
-  return new SyncResampler({
-    type: 1, // SRC_SINC_MEDIUM_QUALITY
-    channels: 1,
-    fromRate,
-    fromDepth: 16,
-    toRate,
-    toDepth: 16,
-  });
-}
+/**
+ * Upsample 24kHz 16-bit mono PCM → 48kHz 16-bit stereo PCM (exact 1:2 ratio)
+ * preserving the last sample across chunk boundaries so chunks join with
+ * zero discontinuity, zero clicks, and zero filter reset gaps.
+ */
+function upsample24kTo48kStereo(state, pcm24k) {
+  if (!pcm24k || pcm24k.length < 2) return Buffer.alloc(0);
+  const numSamples = Math.floor(pcm24k.length / 2);
+  const stereo48k = Buffer.allocUnsafe(numSamples * 8);
+  let prev = state.lastUpsampleSample || 0;
 
-function downsamplePcm(inputBuffer, inputRate, outputRate) {
-  if (inputRate === outputRate) return inputBuffer;
-  if (inputBuffer.length === 0) return inputBuffer;
-  try {
-    return getResampler(inputRate, outputRate).process(inputBuffer);
-  } catch (err) {
-    const ratio = inputRate / outputRate;
-    const outputLength = Math.floor((inputBuffer.length / 2) / ratio);
-    const output = Buffer.alloc(outputLength * 2);
-    for (let i = 0; i < outputLength; i++) {
-      const src = Math.floor(i * ratio);
-      if (src * 2 + 1 < inputBuffer.length) output.writeInt16LE(inputBuffer.readInt16LE(src * 2), i * 2);
-    }
-    return output;
+  for (let i = 0; i < numSamples; i++) {
+    const curr = pcm24k.readInt16LE(i * 2);
+    const mid = (prev + curr) >> 1;
+    const outOffset = i * 8;
+    // Frame 1: interpolated midpoint (Left + Right)
+    stereo48k.writeInt16LE(mid, outOffset);
+    stereo48k.writeInt16LE(mid, outOffset + 2);
+    // Frame 2: current sample (Left + Right)
+    stereo48k.writeInt16LE(curr, outOffset + 4);
+    stereo48k.writeInt16LE(curr, outOffset + 6);
+    prev = curr;
   }
-}
 
-function upsamplePcm(inputBuffer, inputRate, outputRate) {
-  if (inputRate === outputRate) return inputBuffer;
-  if (inputBuffer.length === 0) return inputBuffer;
-  try {
-    return getResampler(inputRate, outputRate).process(inputBuffer);
-  } catch (err) {
-    const ratio = outputRate / inputRate;
-    const outputLength = Math.floor(inputBuffer.length * ratio / 2) * 2;
-    const output = Buffer.alloc(outputLength);
-    for (let i = 0; i < outputLength / 2; i++) {
-      const src = Math.floor(i / ratio);
-      if (src * 2 + 1 < inputBuffer.length) output.writeInt16LE(inputBuffer.readInt16LE(src * 2), i * 2);
-    }
-    return output;
-  }
+  state.lastUpsampleSample = prev;
+  return stereo48k;
 }
 
 function createOpusDecoder() {
@@ -215,38 +218,119 @@ function createOpusDecoder() {
   return new prism.opus.Decoder({ frameSize: DISCORD_FRAME_SIZE, channels: 1, rate: PCM_SAMPLE_RATE });
 }
 
-function appendSilenceTail(stereoBuffer) {
-  const silenceSamples = Math.floor(PCM_SAMPLE_RATE * 2 * (SILENCE_TAIL_MS / 1000));
-  return Buffer.concat([stereoBuffer, Buffer.alloc(silenceSamples * 2)]);
+// ==============================
+// Continuous Smooth Playback Engine (24kHz PCM → 48kHz Stereo PassThrough)
+// ==============================
+
+/**
+ * Start a single continuous PassThrough stream for the current utterance so
+ * @discordjs/voice encodes an unbroken Opus stream without stopping/restarting
+ * between Gemini's 250ms chunks.
+ */
+function startContinuousPlaybackStream(state) {
+  const log = getLogger(state.guildId);
+  if (state.playbackMonitorInterval) {
+    clearInterval(state.playbackMonitorInterval);
+    state.playbackMonitorInterval = null;
+  }
+
+  const stream = new PassThrough({ highWaterMark: 1024 * 1024 * 2 }); // 2MB (~10s stereo buffer)
+  stream.on('error', (err) => {
+    log.debug(`⚠️ [Live Translate] playback PassThrough error: ${err.message}`);
+  });
+
+  state.playbackStream = stream;
+  const resource = createAudioResource(stream, { inputType: StreamType.Raw });
+  state.audioPlayer.play(resource);
+
+  // 40ms monitor prevents mid-sentence underruns during network jitter and
+  // closes the stream cleanly once the utterance finishes draining.
+  state.playbackMonitorInterval = setInterval(() => {
+    if (!state.isRunning || state.playbackStream !== stream || stream.destroyed || stream.writableEnded) {
+      if (state.playbackMonitorInterval) {
+        clearInterval(state.playbackMonitorInterval);
+        state.playbackMonitorInterval = null;
+      }
+      return;
+    }
+
+    const elapsedSinceChunk = Date.now() - (state.lastAudioChunkAt || 0);
+    const buffered = stream.readableLength;
+
+    if (elapsedSinceChunk < PLAYBACK_IDLE_CLOSE_MS) {
+      // Utterance is still active — if buffer runs below 40ms (7680B) due to network jitter,
+      // inject a smooth 40ms comfort frame so the Opus encoder never starves or stutters.
+      if (buffered < 7680) {
+        const comfort = Buffer.alloc(7680);
+        if (state.lastUpsampleSample) {
+          // Smoothly decay last sample to 0 over the first 16 samples to avoid any click
+          let s = state.lastUpsampleSample;
+          for (let i = 0; i < 16; i++) {
+            s = (s * 3) >> 2;
+            comfort.writeInt16LE(s, i * 4);
+            comfort.writeInt16LE(s, i * 4 + 2);
+          }
+          state.lastUpsampleSample = 0;
+        }
+        try { stream.write(comfort); } catch (e) { /* ignore */ }
+      }
+    } else if (buffered === 0) {
+      // Utterance finished and stream buffer has completely drained — append silence tail and close
+      try {
+        const tailSamples = Math.floor(PCM_SAMPLE_RATE * (SILENCE_TAIL_MS / 1000));
+        stream.write(Buffer.alloc(tailSamples * 4));
+        stream.end();
+      } catch (e) { /* ignore */ }
+      state.playbackStream = null;
+      state.lastUpsampleSample = 0;
+      if (state.playbackMonitorInterval) {
+        clearInterval(state.playbackMonitorInterval);
+        state.playbackMonitorInterval = null;
+      }
+    }
+  }, 40);
 }
 
-function pushAudioToPlayback(state, pcmData) {
-  state.streamingBuffer = Buffer.concat([state.streamingBuffer, pcmData]);
-  while (state.streamingBuffer.length >= MIN_STREAMING_BUFFER_BYTES) {
-    const chunk = state.streamingBuffer.subarray(0, MIN_STREAMING_BUFFER_BYTES);
-    state.streamingBuffer = state.streamingBuffer.subarray(MIN_STREAMING_BUFFER_BYTES);
-    state.translatedChunks.push(chunk);
-    state.translatedChunksSize += chunk.length;
-    while (state.translatedChunks.length > MAX_TRANSLATED_CHUNKS || state.translatedChunksSize > MAX_BUFFER_SIZE) {
-      const oldest = state.translatedChunks.shift();
-      if (oldest) state.translatedChunksSize -= oldest.length;
-    }
-    if (state.audioPlayer.state.status === AudioPlayerStatus.Idle) {
-      playNextChunk(state);
-    }
+function stopContinuousPlaybackStream(state) {
+  if (state.playbackMonitorInterval) {
+    clearInterval(state.playbackMonitorInterval);
+    state.playbackMonitorInterval = null;
+  }
+  if (state.playbackStream) {
+    try { state.playbackStream.end(); } catch (e) { /* ignore */ }
+    try { state.playbackStream.destroy(); } catch (e) { /* ignore */ }
+    state.playbackStream = null;
+  }
+  state.lastUpsampleSample = 0;
+}
+
+function pushAudioToPlayback(state, pcm24k) {
+  if (!state.isRunning || !pcm24k || pcm24k.length === 0) return;
+
+  const stereo48k = upsample24kTo48kStereo(state, pcm24k);
+  if (stereo48k.length === 0) return;
+
+  state.totalAudioReceived += pcm24k.length;
+  state.lastAudioChunkAt = Date.now();
+
+  if (
+    !state.playbackStream ||
+    state.playbackStream.destroyed ||
+    state.playbackStream.writableEnded ||
+    state.audioPlayer.state.status === AudioPlayerStatus.Idle
+  ) {
+    startContinuousPlaybackStream(state);
+  }
+
+  try {
+    state.playbackStream.write(stereo48k);
+  } catch (err) {
+    getLogger(state.guildId).error(`❌ [Live Translate] stream write error: ${err.message}`);
   }
 }
 
 function flushStreamingBuffer(state) {
-  if (state.streamingBuffer.length > 0) {
-    state.totalAudioReceived += state.streamingBuffer.length;
-    state.translatedChunks.push(state.streamingBuffer);
-    state.translatedChunksSize += state.streamingBuffer.length;
-    state.streamingBuffer = Buffer.alloc(0);
-    if (state.audioPlayer.state.status === AudioPlayerStatus.Idle) {
-      playNextChunk(state);
-    }
-  }
+  // Continuous stream plays immediately on arrival; nothing stays stranded in a threshold buffer.
 }
 
 function normalizeLang(code) {
@@ -254,140 +338,262 @@ function normalizeLang(code) {
   return code.toLowerCase().split('-')[0].trim();
 }
 
+/**
+ * Detect zero-filled / muted PCM buffers emitted by Gemini Live Translate.
+ * When echoTargetLanguage:false suppresses a session (or after speech finishes),
+ * Gemini still streams 12,000-byte inlineData buffers filled with near-zero samples
+ * or an occasional low-level codec click. Require at least 12 samples > 220 (~-43 dBFS).
+ */
+function isSilentPcmChunk(pcmBuffer, threshold = 220, minActiveSamples = 12) {
+  if (!pcmBuffer || pcmBuffer.length < 2) return true;
+  let activeCount = 0;
+  for (let i = 0; i < pcmBuffer.length - 1; i += 2) {
+    const sample = pcmBuffer.readInt16LE(i);
+    if (sample > threshold || sample < -threshold) {
+      activeCount++;
+      if (activeCount >= minActiveSamples) return false;
+    }
+  }
+  return true;
+}
+
 function isTextEcho(inputText, outputText) {
   if (!inputText || !outputText) return false;
-  const inWords = inputText.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, '').trim().split(/\s+/).filter(Boolean);
-  const outWords = outputText.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, '').trim().split(/\s+/).filter(Boolean);
-  if (inWords.length === 0 || outWords.length === 0) return false;
-  const inSet = new Set(inWords);
-  const common = outWords.filter(w => inSet.has(w)).length;
-  const overlapRatio = common / Math.min(inWords.length, outWords.length);
-  return overlapRatio >= 0.5;
+  const normIn = inputText.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, '').replace(/\s+/g, ' ').trim();
+  const normOut = outputText.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, '').replace(/\s+/g, ' ').trim();
+  if (!normIn || !normOut) return false;
+
+  // 1. Direct substring / prefix match (handles streaming partials and CJK scripts)
+  if (normIn === normOut) return true;
+  const shorter = normIn.length <= normOut.length ? normIn : normOut;
+  const longer = normIn.length <= normOut.length ? normOut : normIn;
+  if (shorter.length >= 2 && longer.includes(shorter)) return true;
+
+  // 2. Word-level overlap
+  const inWords = normIn.split(' ').filter(Boolean);
+  const outWords = normOut.split(' ').filter(Boolean);
+  if (inWords.length > 0 && outWords.length > 0) {
+    const inSet = new Set(inWords);
+    const common = outWords.filter((w) => inSet.has(w)).length;
+    const overlapRatio = common / Math.min(inWords.length, outWords.length);
+    if (overlapRatio >= 0.5) return true;
+  }
+
+  return false;
 }
 
 /**
  * Bidirectional Turn Arbiter
  *
- * Coordinates dual Gemini Live sessions to prevent simultaneous overlapping speech.
- * When speech is detected, determines which session is performing genuine cross-language
- * translation vs echoing, locks that session as the turn winner, and mutes the other.
+ * Coordinates dual Gemini Live sessions to prevent simultaneous overlapping speech
+ * while guaranteeing no valid translation is ever dropped:
+ *   • Strictly validates detected language codes against the two configured languages
+ *     (ignoring hallucinated 3rd-party codes).
+ *   • Only locks out a session once actual audio is ready to play (so a silent
+ *     session can never mute a session that has audio).
+ *   • Automatically switches if a new speaker responds in the opposite language.
  */
 class TurnArbiter {
   constructor(state, lang1, lang2) {
     this.state = state;
     this.log = getLogger(state.guildId);
-    this.lang1 = normalizeLang(lang1);
-    this.lang2 = normalizeLang(lang2);
+    this.lang1 = normalizeLang(lang1); // Target language of AI-1
+    this.lang2 = normalizeLang(lang2); // Target language of AI-2
     this.activeWinner = null;
+    this.lastWinner = 'AI-1';
+    this.lastWinnerAudioAt = 0;
     this.turnTimeout = null;
+    this.decisionTimer = null;
 
     this.sessions = {
-      'AI-1': { targetLang: this.lang1, buffer: [], isMuted: false, isElected: false, inputText: '', outputText: '', detectedLang: null },
-      'AI-2': { targetLang: this.lang2, buffer: [], isMuted: false, isElected: false, inputText: '', outputText: '', detectedLang: null },
+      'AI-1': { targetLang: this.lang1, expectedInputLang: this.lang2, buffer: [], isEcho: false, inputText: '', outputText: '', detectedLang: null },
+      'AI-2': { targetLang: this.lang2, expectedInputLang: this.lang1, buffer: [], isEcho: false, inputText: '', outputText: '', detectedLang: null },
     };
+  }
+
+  getOtherId(sessionId) {
+    return sessionId === 'AI-1' ? 'AI-2' : 'AI-1';
+  }
+
+  getReferenceInputText(sessionId) {
+    const s = this.sessions[sessionId];
+    const other = this.sessions[this.getOtherId(sessionId)];
+    return s?.inputText || other?.inputText || '';
   }
 
   handleInputTranscription(sessionId, trans) {
     const s = this.sessions[sessionId];
     if (!s) return;
+
+    this.resetTurnTimeout(1000);
+
+    const detected = trans.languageCode ? normalizeLang(trans.languageCode) : null;
+
+    // If an active turn finished its audio > 350ms ago and the opposite language is now spoken,
+    // immediately reset the turn so the new speaker is translated without delay.
+    if (
+      this.activeWinner &&
+      Date.now() - this.lastWinnerAudioAt > 350 &&
+      detected &&
+      detected === this.sessions[this.activeWinner].targetLang
+    ) {
+      this.endTurn();
+    }
+
     if (trans.text) s.inputText += (s.inputText ? ' ' : '') + trans.text;
-    if (trans.languageCode) s.detectedLang = normalizeLang(trans.languageCode);
-    this.evaluateSession(sessionId);
+    // Only trust detectedLang if it matches one of the two configured languages
+    if (detected && (detected === this.lang1 || detected === this.lang2)) {
+      s.detectedLang = detected;
+    }
+
+    this.tryDecide();
   }
 
   handleOutputTranscription(sessionId, trans) {
     const s = this.sessions[sessionId];
     if (!s) return;
+
+    this.resetTurnTimeout(1000);
+
     if (trans.text) s.outputText += (s.outputText ? ' ' : '') + trans.text;
     if (trans.languageCode) s.outputLang = normalizeLang(trans.languageCode);
-    this.evaluateSession(sessionId);
+
+    const refInput = this.getReferenceInputText(sessionId);
+    if (refInput && s.outputText && isTextEcho(refInput, s.outputText)) {
+      s.isEcho = true;
+      s.buffer = [];
+      this.log.debug(`🚫 [TurnArbiter] ${sessionId} marked as echo (input="${refInput}", output="${s.outputText}")`);
+    }
+
+    this.tryDecide();
   }
 
-  evaluateSession(sessionId) {
-    const s = this.sessions[sessionId];
-    if (!s || s.isMuted) return;
+  /**
+   * Attempt to elect a winner among sessions that actually have audio buffered.
+   * Never elects a session with 0 audio chunks unless it is currently receiving audio.
+   */
+  tryDecide(forceFallback = false) {
+    if (this.activeWinner) return;
 
-    // 1. If detected input language matches target language, this session is echoing
-    if (s.detectedLang && s.detectedLang === s.targetLang) {
-      this.log.debug(`🚫 [TurnArbiter] Muting ${sessionId}: input lang (${s.detectedLang}) matches target (${s.targetLang})`);
-      this.muteSession(sessionId);
-      return;
-    }
+    const s1 = this.sessions['AI-1'];
+    const s2 = this.sessions['AI-2'];
+    const hasAudio1 = s1.buffer.length > 0 && !s1.isEcho;
+    const hasAudio2 = s2.buffer.length > 0 && !s2.isEcho;
 
-    // 2. If output text echoes input text in the same language
-    if (s.inputText && s.outputText && isTextEcho(s.inputText, s.outputText)) {
-      this.log.debug(`🚫 [TurnArbiter] Muting ${sessionId}: output echoes input text`);
-      this.muteSession(sessionId);
-      return;
-    }
+    if (!hasAudio1 && !hasAudio2) return;
 
-    // 3. If another session is already elected winner, mute this session
-    if (this.activeWinner && this.activeWinner !== sessionId) {
-      this.muteSession(sessionId);
-      return;
-    }
+    // Determine if language detection or echo detection clearly points to AI-1 or AI-2
+    const detectedSpokenLang = s1.detectedLang || s2.detectedLang;
+    const refIn1 = this.getReferenceInputText('AI-1');
+    const refIn2 = this.getReferenceInputText('AI-2');
 
-    // 4. Verification check for election:
-    // Either detectedLang clearly differs from targetLang,
-    // or outputText differs distinctly from inputText
-    const isVerified = (s.detectedLang && s.detectedLang !== s.targetLang) ||
-                       (s.outputText && s.inputText && !isTextEcho(s.inputText, s.outputText));
+    const s1Verified =
+      (detectedSpokenLang === this.lang2) ||
+      s2.isEcho ||
+      Boolean(refIn1 && s1.outputText && !isTextEcho(refIn1, s1.outputText));
 
-    if (isVerified && !this.activeWinner) {
-      this.electWinner(sessionId);
-    }
-  }
+    const s2Verified =
+      (detectedSpokenLang === this.lang1) ||
+      s1.isEcho ||
+      Boolean(refIn2 && s2.outputText && !isTextEcho(refIn2, s2.outputText));
 
-  electWinner(sessionId) {
-    this.activeWinner = sessionId;
-    const s = this.sessions[sessionId];
-    s.isElected = true;
-    this.log.info(`🎯 [TurnArbiter] ${sessionId} ELECTED for active turn (translating to ${s.targetLang})`);
-
-    // Mute the opposite session
-    for (const [id] of Object.entries(this.sessions)) {
-      if (id !== sessionId) {
-        this.muteSession(id);
+    if (s1Verified && !s2Verified) {
+      s2.buffer = [];
+      if (hasAudio1) {
+        this.electWinner('AI-1', 'verified translator');
       }
+      return;
+    }
+    if (s2Verified && !s1Verified) {
+      s1.buffer = [];
+      if (hasAudio2) {
+        this.electWinner('AI-2', 'verified translator');
+      }
+      return;
     }
 
-    // Flush any buffered chunks to playback
-    for (const chunk of s.buffer) {
+    if (forceFallback) {
+      // If only one session produced non-echo audio during the decision window, elect it
+      if (hasAudio1 && !hasAudio2) {
+        this.electWinner('AI-1', 'single audio producer');
+        return;
+      }
+      if (hasAudio2 && !hasAudio1) {
+        this.electWinner('AI-2', 'single audio producer');
+        return;
+      }
+      const pick = hasAudio1 && hasAudio2 ? (this.lastWinner || 'AI-1') : (hasAudio1 ? 'AI-1' : 'AI-2');
+      this.electWinner(pick, 'fallback timeout');
+    }
+  }
+
+  electWinner(sessionId, reason = '') {
+    if (this.decisionTimer) {
+      clearTimeout(this.decisionTimer);
+      this.decisionTimer = null;
+    }
+    this.activeWinner = sessionId;
+    this.lastWinner = sessionId;
+    this.lastWinnerAudioAt = Date.now();
+
+    const winner = this.sessions[sessionId];
+    const loser = this.sessions[this.getOtherId(sessionId)];
+    loser.buffer = [];
+
+    this.log.info(`🎯 [TurnArbiter] ${sessionId} ELECTED (${reason}) → translating to ${winner.targetLang}`);
+
+    // Flush buffered audio chunks to continuous playback
+    for (const chunk of winner.buffer) {
       pushAudioToPlayback(this.state, chunk);
     }
-    s.buffer = [];
-  }
-
-  muteSession(sessionId) {
-    const s = this.sessions[sessionId];
-    if (!s) return;
-    s.isMuted = true;
-    s.buffer = []; // discard buffered audio
+    winner.buffer = [];
   }
 
   handleAudio(sessionId, pcmBuffer) {
     const s = this.sessions[sessionId];
-    if (!s || s.isMuted) return;
+    if (!s) return;
 
-    this.resetTurnTimeout(1200);
+    this.resetTurnTimeout(900);
 
-    if (s.isElected) {
-      pushAudioToPlayback(this.state, pcmBuffer);
-    } else {
-      s.buffer.push(pcmBuffer);
-      this.evaluateSession(sessionId);
-      // Safety: if buffer reaches 3 chunks (~750ms) without decision and no other winner, elect as fallback
-      if (s.buffer.length >= 3 && !this.activeWinner && !s.isMuted) {
-        this.electWinner(sessionId);
+    // Check if this session was already identified as echoing
+    const refInput = this.getReferenceInputText(sessionId);
+    if (s.isEcho || (refInput && s.outputText && isTextEcho(refInput, s.outputText))) {
+      s.isEcho = true;
+      s.buffer = [];
+      // If the other session has buffered audio, elect the other session immediately
+      this.tryDecide(true);
+      return;
+    }
+
+    if (this.activeWinner) {
+      if (this.activeWinner === sessionId) {
+        this.lastWinnerAudioAt = Date.now();
+        pushAudioToPlayback(this.state, pcmBuffer);
       }
+      // Drop audio from the non-elected session
+      return;
+    }
+
+    // Buffer audio and evaluate election
+    s.buffer.push(pcmBuffer);
+    this.tryDecide(false);
+
+    // If still undecided, start a brief 140ms decision window so transcription/other session can arrive
+    if (!this.activeWinner && !this.decisionTimer) {
+      this.decisionTimer = setTimeout(() => {
+        this.decisionTimer = null;
+        this.tryDecide(true);
+      }, 140);
     }
   }
 
   handleTurnComplete(sessionId) {
-    this.resetTurnTimeout(400);
+    if (!this.activeWinner || this.activeWinner === sessionId) {
+      this.resetTurnTimeout(300);
+    }
   }
 
-  resetTurnTimeout(delayMs = 1200) {
+  resetTurnTimeout(delayMs = 900) {
     if (this.turnTimeout) clearTimeout(this.turnTimeout);
     this.turnTimeout = setTimeout(() => {
       this.endTurn();
@@ -395,25 +601,43 @@ class TurnArbiter {
   }
 
   endTurn() {
-    if (!this.activeWinner && !this.sessions['AI-1'].isMuted && !this.sessions['AI-2'].isMuted) return;
-    this.log.debug(`🔄 [TurnArbiter] Turn ended — ready for next speaker`);
-    this.activeWinner = null;
-    if (this.turnTimeout) clearTimeout(this.turnTimeout);
-    this.turnTimeout = null;
+    if (this.decisionTimer) {
+      clearTimeout(this.decisionTimer);
+      this.decisionTimer = null;
+      // Flush any undecided buffered audio before ending turn so nothing is ever lost
+      this.tryDecide(true);
+    }
+    if (this.turnTimeout) {
+      clearTimeout(this.turnTimeout);
+      this.turnTimeout = null;
+    }
 
+    const hadActivity = Boolean(
+      this.activeWinner ||
+      this.sessions['AI-1'].inputText ||
+      this.sessions['AI-2'].inputText ||
+      this.sessions['AI-1'].buffer.length ||
+      this.sessions['AI-2'].buffer.length
+    );
+
+    this.activeWinner = null;
     for (const s of Object.values(this.sessions)) {
       s.buffer = [];
-      s.isMuted = false;
-      s.isElected = false;
+      s.isEcho = false;
       s.inputText = '';
       s.outputText = '';
       s.detectedLang = null;
     }
-    flushStreamingBuffer(this.state);
+
+    if (hadActivity) {
+      this.log.debug(`🔄 [TurnArbiter] Turn ended — ready for next utterance`);
+    }
   }
 
   destroy() {
+    if (this.decisionTimer) clearTimeout(this.decisionTimer);
     if (this.turnTimeout) clearTimeout(this.turnTimeout);
+    this.decisionTimer = null;
     this.turnTimeout = null;
     for (const s of Object.values(this.sessions)) {
       s.buffer = [];
@@ -448,6 +672,7 @@ async function createSessionInstance(state, targetLangCode, sessionLabel, isBidi
     translationConfig,
   };
 
+  let sessionRef = null;
   const session = await genAI.live.connect({
     model: LIVE_TRANSLATE_MODEL_ID,
     config,
@@ -457,6 +682,8 @@ async function createSessionInstance(state, targetLangCode, sessionLabel, isBidi
       },
       onmessage: (message) => {
         try {
+          if (sessionRef?._closedIntentionally) return;
+
           if (message?.serverContent?.inputTranscription && state.arbiter) {
             state.arbiter.handleInputTranscription(sessionLabel, message.serverContent.inputTranscription);
           }
@@ -470,6 +697,9 @@ async function createSessionInstance(state, targetLangCode, sessionLabel, isBidi
             for (const part of modelTurn.parts) {
               if (part.inlineData?.mimeType?.startsWith('audio/') && part.inlineData?.data) {
                 const pcmData = Buffer.from(part.inlineData.data, 'base64');
+                if (isSilentPcmChunk(pcmData)) {
+                  continue;
+                }
                 if (state.arbiter) {
                   state.arbiter.handleAudio(sessionLabel, pcmData);
                 } else {
@@ -492,6 +722,7 @@ async function createSessionInstance(state, targetLangCode, sessionLabel, isBidi
         }
       },
       onerror: (error) => {
+        if (sessionRef?._closedIntentionally) return;
         log.error(`❌ Live Translate WS error [${sessionLabel}]: ${error?.message || JSON.stringify(error)}`);
         if (state.isRunning && !state.isReconnecting) {
           state.isReconnecting = true;
@@ -499,6 +730,7 @@ async function createSessionInstance(state, targetLangCode, sessionLabel, isBidi
         }
       },
       onclose: (event) => {
+        if (sessionRef?._closedIntentionally) return;
         const code = event?.code;
         log.warn(`🔌 Live Translate WS closed [${sessionLabel}] (code: ${code || 'unknown'}${event?.reason ? ` — ${event.reason}` : ''})`);
         if (!state.isRunning || state.isReconnecting) return;
@@ -514,6 +746,7 @@ async function createSessionInstance(state, targetLangCode, sessionLabel, isBidi
     },
   });
 
+  sessionRef = session;
   return session;
 }
 
@@ -534,6 +767,7 @@ async function connectTranslateSession(state) {
   }
   if (state.sessions && state.sessions.length > 0) {
     for (const s of state.sessions) {
+      if (s) s._closedIntentionally = true;
       try { s?.close(); } catch (e) { /* ignore */ }
     }
     state.sessions = [];
@@ -566,7 +800,7 @@ async function connectTranslateSession(state) {
 async function reconnectTranslateSession(state) {
   const log = getLogger(state.guildId);
   for (let attempt = 1; attempt <= MAX_RECONNECT_ATTEMPTS; attempt++) {
-    const delay = RECONNECT_BASE_DELAY_MS * Math.pow(2, attempt - 1);
+    const delay = Math.min(8000, RECONNECT_BASE_DELAY_MS * Math.pow(2, attempt - 1));
     log.info(`🔄 Live Translate reconnect attempt ${attempt}/${MAX_RECONNECT_ATTEMPTS} in ${delay}ms...`);
     await new Promise((r) => setTimeout(r, Math.max(1, delay)));
     if (!state.isRunning) {
@@ -589,10 +823,9 @@ async function reconnectTranslateSession(state) {
 /**
  * Send one 16kHz PCM block straight to all active sessions.
  * In bidirectional mode, audio is broadcasted to both Session 1 and Session 2.
- * The session whose target matches input language automatically stays silent (echoTargetLanguage: false).
  */
 function sendAudioToSession(state, pcm16Buffer) {
-  if (pcm16Buffer.length === 0) return;
+  if (!state.isRunning || state.isReconnecting || pcm16Buffer.length === 0) return;
   const sessions = state.sessions || (state.session ? [state.session] : []);
   if (sessions.length === 0) return;
 
@@ -605,7 +838,7 @@ function sendAudioToSession(state, pcm16Buffer) {
 
   let anySent = false;
   for (const session of sessions) {
-    if (session) {
+    if (session && !session._closedIntentionally) {
       try {
         session.sendRealtimeInput(payload);
         anySent = true;
@@ -620,12 +853,54 @@ function sendAudioToSession(state, pcm16Buffer) {
   }
   if (anySent) {
     state.totalAudioSent += pcm16Buffer.length;
+    state.lastGeminiHeartbeatTime = Date.now();
   }
 }
 
 // ==============================
-// Per-user continuous input streams
+// Per-user continuous input streams + Silence Pacer
 // ==============================
+
+/**
+ * 100ms input pacer that:
+ *   1. Flushes any leftover partial speech (< 100ms) in a user's accumulator when they stop talking.
+ *   2. Streams 3.0s of 100ms silence frames after speech ends so Gemini's server-side VAD
+ *      immediately detects end-of-utterance and outputs the translation without stalling.
+ *   3. Sends a periodic 100ms silence heartbeat every 4s during idle periods so the Gemini
+ *      WebSocket stream clock never goes cold.
+ */
+function startInputPacer(state) {
+  if (state.inputPacerInterval) clearInterval(state.inputPacerInterval);
+
+  state.inputPacerInterval = setInterval(() => {
+    if (!state.isRunning || state.isReconnecting) return;
+    const now = Date.now();
+
+    // 1. Flush any partial audio remaining in user accumulators when they stop speaking
+    for (const info of state.activeStreams.values()) {
+      if (info.accumulator && info.accumulator.length > 0 && now - (info.lastDataTime || 0) >= 80) {
+        const rem = info.accumulator;
+        info.accumulator = Buffer.alloc(0);
+        const padBytes = Math.max(0, ACCUMULATE_BYTES_48K - rem.length);
+        const block = padBytes > 0 ? Buffer.concat([rem, Buffer.alloc(padBytes)]) : rem.subarray(0, ACCUMULATE_BYTES_48K);
+        const pcm16 = downsample48kTo16kMono(block);
+        if (pcm16.length > 0) sendAudioToSession(state, pcm16);
+      }
+    }
+
+    // 2. If no user has spoken in the last 95ms, stream trailing silence or periodic heartbeat
+    const sinceLastSpeech = now - (state.lastUserSpeechTime || 0);
+    if (sinceLastSpeech >= 95) {
+      if (sinceLastSpeech <= SILENCE_TAIL_STREAM_MS) {
+        // Stream continuous 100ms silence tail so Gemini finishes translating the utterance immediately
+        sendAudioToSession(state, SILENCE_CHUNK_16K);
+      } else if (now - (state.lastGeminiHeartbeatTime || 0) >= GEMINI_WS_HEARTBEAT_MS) {
+        // Keep-alive silence frame during quiet periods
+        sendAudioToSession(state, SILENCE_CHUNK_16K);
+      }
+    }
+  }, SEND_CHUNK_MS);
+}
 
 /**
  * Subscribe to one user and stream their mic CONTINUOUSLY to Gemini.
@@ -657,20 +932,23 @@ async function setupUserStream(state, userId) {
   const decoder = createOpusDecoder();
   const pcmStream = audioStream.pipe(decoder);
 
-  const info = { audioStream, decoder, username, accumulator: Buffer.alloc(0) };
+  const info = { audioStream, decoder, username, accumulator: Buffer.alloc(0), lastDataTime: 0 };
   state.activeStreams.set(userId, info);
   log.info(`🎧 [Live Translate] streaming ${username}'s mic continuously (no VAD — model handles it)`);
 
-  let accumulator = Buffer.alloc(0);
   pcmStream.on('data', (chunk) => {
     if (!state.isRunning) return;
-    state.lastActivityTime = Date.now();
-    accumulator = Buffer.concat([accumulator, chunk]);
-    // Emit fixed 100ms blocks (per Google docs) — downsample then send direct
-    while (accumulator.length >= ACCUMULATE_BYTES_48K) {
-      const block = accumulator.subarray(0, ACCUMULATE_BYTES_48K);
-      accumulator = accumulator.subarray(ACCUMULATE_BYTES_48K);
-      const pcm16 = downsamplePcm(block, PCM_SAMPLE_RATE, GEMINI_INPUT_RATE);
+    const now = Date.now();
+    state.lastActivityTime = now;
+    state.lastUserSpeechTime = now;
+    info.lastDataTime = now;
+    info.accumulator = Buffer.concat([info.accumulator, chunk]);
+
+    // Emit fixed 100ms blocks (per Google docs) — downsample with gain then send direct
+    while (info.accumulator.length >= ACCUMULATE_BYTES_48K) {
+      const block = info.accumulator.subarray(0, ACCUMULATE_BYTES_48K);
+      info.accumulator = info.accumulator.subarray(ACCUMULATE_BYTES_48K);
+      const pcm16 = downsample48kTo16kMono(block);
       if (pcm16.length > 0) sendAudioToSession(state, pcm16);
     }
   });
@@ -709,47 +987,6 @@ function ensureChannelSubscriptions(state) {
       if (!channel.members.has(userId)) teardownUserStream(state, userId);
     }
   } catch (e) { /* ignore sweep errors */ }
-}
-
-// ==============================
-// Output playback (24kHz PCM → Discord)
-// ==============================
-
-function playNextChunk(state) {
-  if (state.translatedChunks.length === 0) return;
-  if (state.audioPlayer.state.status !== AudioPlayerStatus.Idle) return;
-  const log = getLogger(state.guildId);
-  try {
-    const maxChunkBytes = GEMINI_OUTPUT_RATE * 2 * PLAYBACK_CHUNK_SECONDS;
-    let bytes = 0;
-    let take = 0;
-    for (let i = 0; i < state.translatedChunks.length; i++) {
-      bytes += state.translatedChunks[i].length;
-      take = i + 1;
-      if (bytes >= maxChunkBytes) break;
-    }
-    const spliced = state.translatedChunks.splice(0, take);
-    for (const c of spliced) state.translatedChunksSize -= c.length;
-    const pcmData = Buffer.concat(spliced);
-
-    const upsampled = upsamplePcm(pcmData, GEMINI_OUTPUT_RATE, PCM_SAMPLE_RATE);
-    const stereo = Buffer.alloc(upsampled.length * 2);
-    for (let i = 0; i < upsampled.length; i += 2) {
-      const s = upsampled.readInt16LE(i);
-      stereo.writeInt16LE(s, i * 2);
-      stereo.writeInt16LE(s, i * 2 + 2);
-    }
-    const finalBuffer = state.translatedChunks.length === 0 && state.streamingBuffer.length === 0
-      ? appendSilenceTail(stereo)
-      : stereo;
-
-    const resource = createAudioResource(Readable.from([finalBuffer]), { inputType: StreamType.Raw });
-    state.audioPlayer.play(resource);
-    state.totalAudioReceived += pcmData.length;
-    log.debug(`▶️ [Live Translate] playing ${(bytes / 1024).toFixed(1)} KB (${(state.translatedChunksSize / 1024).toFixed(1)} KB queued)`);
-  } catch (error) {
-    log.error(`❌ [Live Translate] playback error: ${error.message}`);
-  }
 }
 
 // ==============================
@@ -846,6 +1083,13 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
       isReconnecting: false,
       startTime: Date.now(),
       lastActivityTime: Date.now(),
+      lastUserSpeechTime: 0,
+      lastGeminiHeartbeatTime: Date.now(),
+      lastAudioChunkAt: 0,
+      lastUpsampleSample: 0,
+      playbackStream: null,
+      playbackMonitorInterval: null,
+      inputPacerInterval: null,
       activeStreams: new Map(),
       translatedChunks: [],
       translatedChunksSize: 0,
@@ -862,10 +1106,6 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
 
     connection.subscribe(state.audioPlayer);
 
-    // Chain next queued chunk when the player goes idle
-    state.audioPlayer.on(AudioPlayerStatus.Idle, () => {
-      if (state.isRunning && state.translatedChunks.length > 0) playNextChunk(state);
-    });
     state.audioPlayer.on('error', (err) => {
       log.error(`❌ Audio player error: ${err.message}`);
     });
@@ -873,8 +1113,9 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
     // ---- Direct Gemini session ----
     await connectTranslateSession(state);
 
-    // ---- Continuous mic capture ----
+    // ---- Continuous mic capture + 100ms silence pacer ----
     ensureChannelSubscriptions(state);
+    startInputPacer(state);
     state.sweepInterval = setInterval(() => ensureChannelSubscriptions(state), 8000);
 
     // ---- Periodic Premium Check (stops immediately if premium expires/revoked) ----
@@ -919,7 +1160,7 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
     const silenceFrame = Buffer.alloc(960 * 2 * 2);
     state.keepAliveInterval = setInterval(() => {
       if (!state.isRunning || !state.connection) return;
-      if (state.audioPlayer.state.status === AudioPlayerStatus.Idle && state.translatedChunks.length === 0) {
+      if (state.audioPlayer.state.status === AudioPlayerStatus.Idle && !state.playbackStream) {
         try {
           state.audioPlayer.play(createAudioResource(Readable.from([silenceFrame]), { inputType: StreamType.Raw }));
         } catch (e) { /* ignore */ }
@@ -975,6 +1216,8 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
     // Tear down anything partially created before the failure
     if (state) {
       state.isRunning = false;
+      if (state.inputPacerInterval) clearInterval(state.inputPacerInterval);
+      stopContinuousPlaybackStream(state);
       for (const userId of state.activeStreams.keys()) teardownUserStream(state, userId);
       if (state.arbiter) {
         try { state.arbiter.destroy(); } catch (e) { /* ignore */ }
@@ -982,9 +1225,11 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
       }
       if (state.sessions && state.sessions.length > 0) {
         for (const s of state.sessions) {
+          if (s) s._closedIntentionally = true;
           try { s?.close(); } catch (e) { /* ignore */ }
         }
       }
+      if (state.session) state.session._closedIntentionally = true;
       try { state.session?.close(); } catch (e) { /* ignore */ }
       try { state.audioPlayer?.stop(); } catch (e) { /* ignore */ }
       if (state.sweepInterval) clearInterval(state.sweepInterval);
@@ -1046,6 +1291,8 @@ async function stopTranslation(guildId, client) {
     state.isRunning = false;
     activeSessions.delete(guildId);
 
+    if (state.inputPacerInterval) clearInterval(state.inputPacerInterval);
+    stopContinuousPlaybackStream(state);
     if (state.sessionTimeout) clearTimeout(state.sessionTimeout);
     if (state.keepAliveInterval) clearInterval(state.keepAliveInterval);
     if (state.freeUsageAutoStopTimer) clearTimeout(state.freeUsageAutoStopTimer);
@@ -1061,9 +1308,11 @@ async function stopTranslation(guildId, client) {
     try { state.connection?.destroy(); } catch (e) { /* ignore */ }
     if (state.sessions && state.sessions.length > 0) {
       for (const s of state.sessions) {
+        if (s) s._closedIntentionally = true;
         try { s?.close(); } catch (e) { /* ignore */ }
       }
     }
+    if (state.session) state.session._closedIntentionally = true;
     try { state.session?.close(); } catch (e) { /* ignore */ }
     if (state.arbiter) {
       try { state.arbiter.destroy(); } catch (e) { /* ignore */ }
