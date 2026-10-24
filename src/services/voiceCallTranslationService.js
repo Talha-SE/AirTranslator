@@ -41,7 +41,6 @@ const { Readable, Transform, PassThrough } = require('stream');
 const { EmbedBuilder } = require('discord.js');
 const Server = require('../models/Server');
 const VoiceCallTranslation = require('../models/VoiceCallTranslation');
-const { createUserVAD, VAD_SPEECH_THRESHOLD } = require('./vadService');
 const { SampleRate: SampleRateStream } = require('libsamplerate');
 // gemini-3.5-live-translate-preview runs through its own direct-stream service
 // (liveTranslateService.js) — the turn-based models below are completely untouched.
@@ -200,15 +199,6 @@ const MAX_STREAM_RECOVERY_ATTEMPTS = 5;
 
 /** Max number of flashModelAudioParts before dropping oldest (prevents unbounded growth for turn-based models) */
 const MAX_FLASH_MODEL_PARTS = 10000; // Support ~16 min of audio at ~100ms parts
-
-/** VAD: Minimum speech probability to consider audio as speech */
-const VAD_MIN_SPEECH_PROB = 0.4;
-
-/** VAD: Max consecutive noise frames before skipping audio send */
-const VAD_MAX_NOISE_FRAMES = 20;
-
-/** VAD: Min speech ratio (speech/total frames) required to send utterance to Gemini */
-const VAD_MIN_SPEECH_RATIO = 0.15;
 
 /** How often to force-flush accumulated PCM for turn-based models (prevents buffer bloat on long speech) */
 const TURN_BASED_FLUSH_INTERVAL_MS = 30000; // 30s
@@ -932,11 +922,6 @@ function clearUserStream(state, userId, log) {
   if (info.flushInterval) clearInterval(info.flushInterval);
   try { info.decoder?.destroy(); } catch (e) { /* ignore */ }
   try { info.audioStream?.destroy(); } catch (e) { /* ignore */ }
-  // Cleanup VAD instance
-  if (info.userVAD) {
-    info.userVAD.destroy().catch(() => {});
-    info.userVAD = null;
-  }
   state.activeStreams.delete(userId);
   if (log) log.debug(`🧹 Cleaned stream for ${info.username || userId}`);
 }
@@ -1124,24 +1109,8 @@ async function setupUserStream(state, userId, source = 'direct') {
     subscribedAt: Date.now(),
     subscribeSource: source,
     utteranceCount: 0,
-    /** Silero VAD instance for this user */
-    userVAD: null,
-    /** Track speech probability for current chunk */
-    lastSpeechProbability: 0,
-    /** Count consecutive noise frames (no speech) */
-    consecutiveNoiseFrames: 0,
-    /** Track if any speech was detected in current utterance */
-    hasSpeechBeenDetected: false,
   };
   state.activeStreams.set(userId, streamInfo);
-
-  // Create per-user Silero VAD instance
-  try {
-    streamInfo.userVAD = await createUserVAD(userId, username);
-    log.debug(`🎤 VAD initialized for ${username}`);
-  } catch (vadErr) {
-    log.warn(`⚠️ VAD init failed for ${username}: ${vadErr.message} — proceeding without VAD`);
-  }
 
   const pcmStream = audioStream.pipe(decoder);
   const pcmChunks = streamInfo.pcmChunks;
@@ -1154,7 +1123,6 @@ async function setupUserStream(state, userId, source = 'direct') {
   });
 
   // Turn-based mode: periodic force-flush prevents PCM buffer bloat on long speech
-  // Also runs VAD to track speech state for filtering the final utterance
   streamInfo.flushInterval = setInterval(async () => {
     if (pcmChunks.length > streamInfo.lastFlushIndex && state.geminiSession && state.isRunning) {
       const newChunks = pcmChunks.slice(streamInfo.lastFlushIndex);
@@ -1169,28 +1137,6 @@ async function setupUserStream(state, userId, source = 'direct') {
       }
       const downsampled = downsamplePcm(buffer, PCM_SAMPLE_RATE, GEMINI_INPUT_RATE);
       if (downsampled.length > 0) {
-        // Run VAD on this chunk to track speech state
-        if (streamInfo.userVAD) {
-          try {
-            const vadResult = await streamInfo.userVAD.processChunk(downsampled);
-            streamInfo.lastSpeechProbability = vadResult.probability;
-            
-            // Log VAD debug info for first few frames
-            if (streamInfo.consecutiveNoiseFrames < 5 || vadResult.isSpeech) {
-              const dbg = vadResult.debug || {};
-              log.debug(`📊 ${username}: VAD rms=${dbg.rms?.toFixed(6) || 'N/A'} peak=${dbg.peakAmplitude?.toFixed(6) || 'N/A'} speech=${vadResult.isSpeech} frames=${dbg.samplesProcessed} chunk=${(downsampled.length / 1024).toFixed(1)}KB`);
-            }
-            
-            if (vadResult.isSpeech || vadResult.hadSpeechThisChunk) {
-              streamInfo.hasSpeechBeenDetected = true;
-              streamInfo.consecutiveNoiseFrames = 0;
-            } else {
-              streamInfo.consecutiveNoiseFrames++;
-            }
-          } catch (vadErr) {
-            // VAD error — continue without filtering
-          }
-        }
         sendChunkToGemini(state, downsampled).catch((err) => {
           log.warn(`⚠️ ${username}: Force-flush send error: ${err.message}`);
         });
@@ -1213,12 +1159,7 @@ async function setupUserStream(state, userId, source = 'direct') {
 
     // Input diagnostics: no PCM data at all
     if (pcmChunks.length === 0 || totalBytes === 0) {
-      log.warn(`🔇 ${username}: Speech ended but NO PCM received — likely Discord client input/VAD/mic issue (source: ${streamInfo.subscribeSource})`);
-      // Cleanup VAD
-      if (streamInfo.userVAD) {
-        await streamInfo.userVAD.destroy().catch(() => {});
-        streamInfo.userVAD = null;
-      }
+      log.warn(`🔇 ${username}: Speech ended but NO PCM received — likely Discord client input/mic issue (source: ${streamInfo.subscribeSource})`);
       scheduleUserStreamRecovery(state, userId, 'empty-audio');
       return;
     }
@@ -1226,22 +1167,12 @@ async function setupUserStream(state, userId, source = 'direct') {
     if (!state.geminiSession || !state.isRunning) {
       const durationMs = Math.round((totalBytes / 2) / PCM_SAMPLE_RATE * 1000);
       log.debug(`⏹️ ${username}: Speech ended — skipped (${(totalBytes / 1024).toFixed(1)} KB, ${durationMs}ms) — no active session`);
-      // Cleanup VAD
-      if (streamInfo.userVAD) {
-        await streamInfo.userVAD.destroy().catch(() => {});
-        streamInfo.userVAD = null;
-      }
       return;
     }
 
     const startIndex = info?.lastFlushIndex || 0;
     if (startIndex >= pcmChunks.length) {
       log.debug(`⏹️ ${username}: No new audio since last stream flush — skipping final send`);
-      // Cleanup VAD
-      if (streamInfo.userVAD) {
-        await streamInfo.userVAD.destroy().catch(() => {});
-        streamInfo.userVAD = null;
-      }
       return;
     }
 
@@ -1249,61 +1180,15 @@ async function setupUserStream(state, userId, source = 'direct') {
     const fullUtterance = Buffer.concat(finalChunks);
     const durationMs = Math.round((fullUtterance.length / 2) / PCM_SAMPLE_RATE * 1000);
 
-    if (durationMs < 200) {
-      log.debug(`⏹️ ${username}: Speech too short (${durationMs}ms), skipping`);
-      // Cleanup VAD instance
-      if (streamInfo.userVAD) {
-        await streamInfo.userVAD.destroy().catch(() => {});
-        streamInfo.userVAD = null;
-      }
+    if (durationMs < 50) {
+      log.debug(`⏹️ ${username}: Audio chunk too short/empty (${durationMs}ms), skipping`);
       return;
     }
 
-    // === Downsample once, reuse for both VAD and Gemini ===
+    // === Downsample once for Gemini ===
     const downsampled = downsamplePcm(fullUtterance, PCM_SAMPLE_RATE, GEMINI_INPUT_RATE);
     if (downsampled.length === 0) {
       log.warn(`⚠️ ${username}: Downsampled audio empty, skipping`);
-      if (streamInfo.userVAD) {
-        await streamInfo.userVAD.destroy().catch(() => {});
-        streamInfo.userVAD = null;
-      }
-      return;
-    }
-
-    // === Run VAD on the full accumulated utterance ===
-    // In turn-based mode, the 30s flushInterval may never fire before the stream ends,
-    // so VAD hasn't processed any audio yet. Run it now on the complete utterance.
-    if (streamInfo.userVAD && !streamInfo.hasSpeechBeenDetected) {
-      try {
-        // Feed audio to VAD in chunks to simulate real-time processing
-        const CHUNK_SIZE = GEMINI_INPUT_RATE * 2; // 1 second of 16kHz audio = 32000 bytes
-        for (let offset = 0; offset < downsampled.length; offset += CHUNK_SIZE) {
-          const chunk = downsampled.subarray(offset, Math.min(offset + CHUNK_SIZE, downsampled.length));
-          const vadResult = streamInfo.userVAD.processChunk(chunk);
-          if (vadResult.isSpeech || vadResult.hadSpeechThisChunk) {
-            streamInfo.hasSpeechBeenDetected = true;
-            log.debug(`🎤 ${username}: VAD detected speech in final utterance (rms=${vadResult.rms?.toFixed(6)}, frames: speech=${vadResult.totalSpeechFrames}, noise=${vadResult.totalNoiseFrames})`);
-            break;
-          }
-        }
-        if (!streamInfo.hasSpeechBeenDetected) {
-          log.debug(`🔇 ${username}: VAD scan found no speech in ${durationMs}ms utterance (all frames below threshold)`);
-        }
-      } catch (vadErr) {
-        log.debug(`⚠️ ${username}: VAD scan error: ${vadErr.message} — sending anyway`);
-        streamInfo.hasSpeechBeenDetected = true;
-      }
-    }
-
-    // Cleanup VAD instance
-    if (streamInfo.userVAD) {
-      await streamInfo.userVAD.destroy().catch(() => {});
-      streamInfo.userVAD = null;
-    }
-
-    // === VAD FILTER: Skip utterance if no speech was detected ===
-    if (!streamInfo.hasSpeechBeenDetected) {
-      log.debug(`🔇 ${username}: Utterance skipped — no speech detected by VAD (${(fullUtterance.length / 1024).toFixed(1)} KB, ${durationMs}ms, noise-only)`);
       return;
     }
 
@@ -1347,7 +1232,7 @@ async function setupUserStream(state, userId, source = 'direct') {
     scheduleUserStreamRecovery(state, userId, `pcm-error: ${err.message}`);
   });
 
-  log.info(`🎧 Subscribed to ${username} (${userId}) [${streamInfo.subscribeSource}] ${streamInfo.userVAD ? '(VAD enabled)' : '(VAD disabled)'}`);
+  log.info(`🎧 Subscribed to ${username} (${userId}) [${streamInfo.subscribeSource}]`);
 }
 
 /**
@@ -2103,18 +1988,13 @@ async function stopTranslation(guildId, client) {
     state.recoveryTimers.clear();
     state.recoveryAttempts.clear();
 
-    // Destroy all active streams, decoders, VAD instances, and clear flushing intervals
+    // Destroy all active streams, decoders, and clear flushing intervals
     for (const [userId, streamInfo] of state.activeStreams) {
       if (streamInfo.flushInterval) {
         clearInterval(streamInfo.flushInterval);
       }
       try { streamInfo.decoder?.destroy(); } catch (e) { /* ignore */ }
       try { streamInfo.audioStream?.destroy(); } catch (e) { /* ignore */ }
-      // Destroy VAD instance
-      if (streamInfo.userVAD) {
-        streamInfo.userVAD.destroy().catch(() => {});
-        streamInfo.userVAD = null;
-      }
     }
     state.activeStreams.clear();
 

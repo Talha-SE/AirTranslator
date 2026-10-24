@@ -225,30 +225,26 @@ function appendSilenceTail(stereoBuffer) {
 // ==============================
 
 /**
- * Connect to gemini-3.5-live-translate-preview.
- * Config mirrors Google's documented setup exactly:
- *   - AUDIO output modality only
- *   - translationConfig.targetLanguageCode = the user's chosen output language
- *   - NO systemInstruction, NO voice config, NO transcription extras
+ * Helper to construct and connect a single Live Translate session.
+ * For bidirectional translation, echoTargetLanguage is set to false so the session
+ * stays silent whenever input speech matches targetLanguageCode.
  */
-async function connectTranslateSession(state) {
+async function createSessionInstance(state, targetLangCode, sessionLabel, isBidirectional) {
   const log = getLogger(state.guildId);
-  log.info(`🔌 Opening DIRECT Gemini Live Translate session (${LIVE_TRANSLATE_MODEL_ID})...`);
-
   const genAI = getGenAIClient();
 
-  // Exactly the fields supported by gemini-3.5-live-translate-preview
-  // (per https://ai.google.dev/gemini-api/docs/live-api/live-translate):
-  // responseModalities + transcription toggles + translationConfig.
-  // Sending any other Live field (mediaResolution, contextWindowCompression,
-  // systemInstruction, tools…) makes the server close the socket with 1007.
+  const translationConfig = {
+    targetLanguageCode: toBcp47(targetLangCode),
+  };
+  if (isBidirectional) {
+    translationConfig.echoTargetLanguage = false;
+  }
+
   const config = {
     responseModalities: ['AUDIO'],
     inputAudioTranscription: {},
     outputAudioTranscription: {},
-    translationConfig: {
-      targetLanguageCode: toBcp47(state.targetLanguage),
-    },
+    translationConfig,
   };
 
   const session = await genAI.live.connect({
@@ -256,12 +252,12 @@ async function connectTranslateSession(state) {
     config,
     callbacks: {
       onopen: () => {
-        log.success('✅ Gemini Live Translate session connected (continuous stream)');
+        log.success(`✅ Gemini Live Translate session [${sessionLabel}] connected → output: ${targetLangCode}${isBidirectional ? ' (auto-switch active)' : ''}`);
       },
       onmessage: (message) => {
         try {
           // Translated audio arrives as modelTurn inline PCM @ 24kHz — feed it
-          // straight into the playback buffer. Nothing else is added.
+          // straight into the shared playback buffer.
           const modelTurn = message?.serverContent?.modelTurn;
           if (modelTurn?.parts) {
             for (const part of modelTurn.parts) {
@@ -299,12 +295,11 @@ async function connectTranslateSession(state) {
             }
           }
         } catch (err) {
-          log.error(`❌ Error processing Live Translate message: ${err.message}`);
+          log.error(`❌ Error processing Live Translate message [${sessionLabel}]: ${err.message}`);
         }
       },
       onerror: (error) => {
-        log.error(`❌ Live Translate WS error: ${error?.message || JSON.stringify(error)}`);
-        state.session = null;
+        log.error(`❌ Live Translate WS error [${sessionLabel}]: ${error?.message || JSON.stringify(error)}`);
         if (state.isRunning && !state.isReconnecting) {
           state.isReconnecting = true;
           reconnectTranslateSession(state).catch(() => {});
@@ -312,15 +307,10 @@ async function connectTranslateSession(state) {
       },
       onclose: (event) => {
         const code = event?.code;
-        log.warn(`🔌 Live Translate WS closed (code: ${code || 'unknown'}${event?.reason ? ` — ${event.reason}` : ''})`);
-        state.session = null;
+        log.warn(`🔌 Live Translate WS closed [${sessionLabel}] (code: ${code || 'unknown'}${event?.reason ? ` — ${event.reason}` : ''})`);
         if (!state.isRunning || state.isReconnecting) return;
         if (code === 1007) {
-          // 1007 = invalid setup payload. This is a configuration error, not a
-          // transient one — reconnecting with the same payload just loops. Stop
-          // the session immediately so the log shows one clear failure instead
-          // of 3 silent retries.
-          log.error('❌ Live Translate rejected the setup payload (1007). Not retrying — this needs a code/config fix.');
+          log.error(`❌ Live Translate rejected the setup payload (1007) [${sessionLabel}]. Not retrying — this needs a code/config fix.`);
           if (event?.reason) log.error(`   ↳ Gemini reason: ${event.reason}`);
           stopTranslation(state.guildId, state.client).catch(() => {});
           return;
@@ -331,10 +321,46 @@ async function connectTranslateSession(state) {
     },
   });
 
-  state.session = session;
-  state.isReconnecting = false;
-  log.success(`✅ Live Translate session established → output: ${state.targetLanguage} (source auto-detected by model)`);
   return session;
+}
+
+/**
+ * Connect to gemini-3.5-live-translate-preview.
+ * Supports both single-session mode and dual-session bidirectional auto-switch.
+ */
+async function connectTranslateSession(state) {
+  const log = getLogger(state.guildId);
+  const isBidirectional = Boolean(state.sourceLanguage && state.sourceLanguage !== 'auto' && state.sourceLanguage !== state.targetLanguage);
+
+  log.info(`🔌 Opening DIRECT Gemini Live Translate ${isBidirectional ? 'DUAL-AI bidirectional sessions' : 'session'} (${LIVE_TRANSLATE_MODEL_ID})...`);
+
+  // Close existing sessions if reconnecting
+  if (state.sessions && state.sessions.length > 0) {
+    for (const s of state.sessions) {
+      try { s?.close(); } catch (e) { /* ignore */ }
+    }
+    state.sessions = [];
+  }
+
+  // Session 1: Primary session (translates to targetLanguage)
+  const session1 = await createSessionInstance(state, state.targetLanguage, 'AI-1', isBidirectional);
+  state.session = session1;
+  state.session1 = session1;
+
+  if (isBidirectional) {
+    // Session 2: Return session (translates to sourceLanguage)
+    const session2 = await createSessionInstance(state, state.sourceLanguage, 'AI-2', true);
+    state.session2 = session2;
+    state.sessions = [session1, session2];
+    log.success(`✅ Live Translate DUAL-AI sessions established ↔ ${state.sourceLanguage} (AI-2) & ${state.targetLanguage} (AI-1) [Instant Auto-Switch]`);
+  } else {
+    state.session2 = null;
+    state.sessions = [session1];
+    log.success(`✅ Live Translate session established → output: ${state.targetLanguage} (source auto-detected by model)`);
+  }
+
+  state.isReconnecting = false;
+  return session1;
 }
 
 async function reconnectTranslateSession(state) {
@@ -343,7 +369,7 @@ async function reconnectTranslateSession(state) {
     const delay = RECONNECT_BASE_DELAY_MS * Math.pow(2, attempt - 1);
     log.info(`🔄 Live Translate reconnect attempt ${attempt}/${MAX_RECONNECT_ATTEMPTS} in ${delay}ms...`);
     await new Promise((r) => setTimeout(r, Math.max(1, delay)));
-    if (!state.isRunning || state.session) {
+    if (!state.isRunning) {
       state.isReconnecting = false;
       return;
     }
@@ -361,26 +387,39 @@ async function reconnectTranslateSession(state) {
 }
 
 /**
- * Send one 16kHz PCM block straight to the session.
- * NO gain, NO VAD gate, NO silence tail — direct to the API.
+ * Send one 16kHz PCM block straight to all active sessions.
+ * In bidirectional mode, audio is broadcasted to both Session 1 and Session 2.
+ * The session whose target matches input language automatically stays silent (echoTargetLanguage: false).
  */
 function sendAudioToSession(state, pcm16Buffer) {
-  if (!state.session || pcm16Buffer.length === 0) return;
-  try {
-    state.session.sendRealtimeInput({
-      audio: {
-        data: pcm16Buffer.toString('base64'),
-        mimeType: `audio/pcm;rate=${GEMINI_INPUT_RATE}`,
-      },
-    });
-    state.totalAudioSent += pcm16Buffer.length;
-  } catch (error) {
-    getLogger(state.guildId).error(`❌ Live Translate send error: ${error.message}`);
-    state.session = null;
-    if (state.isRunning && !state.isReconnecting) {
-      state.isReconnecting = true;
-      reconnectTranslateSession(state).catch(() => {});
+  if (pcm16Buffer.length === 0) return;
+  const sessions = state.sessions || (state.session ? [state.session] : []);
+  if (sessions.length === 0) return;
+
+  const payload = {
+    audio: {
+      data: pcm16Buffer.toString('base64'),
+      mimeType: `audio/pcm;rate=${GEMINI_INPUT_RATE}`,
+    },
+  };
+
+  let anySent = false;
+  for (const session of sessions) {
+    if (session) {
+      try {
+        session.sendRealtimeInput(payload);
+        anySent = true;
+      } catch (error) {
+        getLogger(state.guildId).error(`❌ Live Translate send error: ${error.message}`);
+        if (state.isRunning && !state.isReconnecting) {
+          state.isReconnecting = true;
+          reconnectTranslateSession(state).catch(() => {});
+        }
+      }
     }
+  }
+  if (anySent) {
+    state.totalAudioSent += pcm16Buffer.length;
   }
 }
 
@@ -564,8 +603,13 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
       return { success: false, error: 'Voice channel not found or invalid' };
     }
 
+    const isBidi = Boolean(sourceLanguage && sourceLanguage !== 'auto' && sourceLanguage !== targetLanguage);
     log.info(`🎤 Starting LIVE TRANSLATE (direct stream) in "${voiceChannel.name}"...`);
-    log.info(`🌐 Output language: ${targetLanguage} — source auto-detected by the model (no VAD, no instructions)`);
+    if (isBidi) {
+      log.info(`🌐 Bidirectional Auto-Switch: ${sourceLanguage} ⇄ ${targetLanguage} (Dual-AI sessions, echoTargetLanguage: false)`);
+    } else {
+      log.info(`🌐 Output language: ${targetLanguage} — source auto-detected by the model (no VAD, no instructions)`);
+    }
 
     // ---- Discord voice connection ----
     connection = joinVoiceChannel({
@@ -594,6 +638,9 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
       connection,
       audioPlayer: createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Play } }),
       session: null,
+      session1: null,
+      session2: null,
+      sessions: [],
       isRunning: true,
       isReconnecting: false,
       startTime: Date.now(),
@@ -728,6 +775,11 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
     if (state) {
       state.isRunning = false;
       for (const userId of state.activeStreams.keys()) teardownUserStream(state, userId);
+      if (state.sessions && state.sessions.length > 0) {
+        for (const s of state.sessions) {
+          try { s?.close(); } catch (e) { /* ignore */ }
+        }
+      }
       try { state.session?.close(); } catch (e) { /* ignore */ }
       try { state.audioPlayer?.stop(); } catch (e) { /* ignore */ }
       if (state.sweepInterval) clearInterval(state.sweepInterval);
@@ -802,7 +854,16 @@ async function stopTranslation(guildId, client) {
 
     try { state.audioPlayer?.stop(); } catch (e) { /* ignore */ }
     try { state.connection?.destroy(); } catch (e) { /* ignore */ }
+    if (state.sessions && state.sessions.length > 0) {
+      for (const s of state.sessions) {
+        try { s?.close(); } catch (e) { /* ignore */ }
+      }
+    }
     try { state.session?.close(); } catch (e) { /* ignore */ }
+    state.sessions = [];
+    state.session = null;
+    state.session1 = null;
+    state.session2 = null;
 
     state.translatedChunks = [];
     state.translatedChunksSize = 0;
