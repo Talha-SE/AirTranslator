@@ -88,6 +88,8 @@ const PLAYBACK_CHUNK_SECONDS = 1.0;
 const SILENCE_TAIL_MS = 100;
 /** Time after last Gemini audio chunk before closing continuous PassThrough stream */
 const PLAYBACK_IDLE_CLOSE_MS = 750;
+/** Turn-gated playback: pause threshold after user stops speaking before playing translation */
+const SPEAKER_PAUSE_THRESHOLD_MS = 500;
 
 /** Buffer caps — protect memory if playback ever lags behind */
 const MAX_BUFFER_SIZE = GEMINI_OUTPUT_RATE * 2 * 1200; // ~57.6MB (~20 min)
@@ -255,6 +257,11 @@ function startContinuousPlaybackStream(state) {
       return;
     }
 
+    if (state.gatedPlaybackQueue && state.gatedPlaybackQueue.length > 0) {
+      // Audio is still held in the gate while user is speaking — do not close stream
+      return;
+    }
+
     const elapsedSinceChunk = Date.now() - (state.lastAudioChunkAt || 0);
 
     if (elapsedSinceChunk >= PLAYBACK_IDLE_CLOSE_MS) {
@@ -279,6 +286,11 @@ function stopContinuousPlaybackStream(state) {
     clearInterval(state.playbackMonitorInterval);
     state.playbackMonitorInterval = null;
   }
+  if (state.gatedPlaybackTimer) {
+    clearTimeout(state.gatedPlaybackTimer);
+    state.gatedPlaybackTimer = null;
+  }
+  state.gatedPlaybackQueue = [];
   if (state.playbackStream) {
     try { state.playbackStream.end(); } catch (e) { /* ignore */ }
     try { state.playbackStream.destroy(); } catch (e) { /* ignore */ }
@@ -287,14 +299,11 @@ function stopContinuousPlaybackStream(state) {
   state.lastUpsampleSample = 0;
 }
 
-function pushAudioToPlayback(state, pcm24k) {
-  if (!state.isRunning || !pcm24k || pcm24k.length === 0) return;
-
-  const stereo48k = upsample24kTo48kStereo(state, pcm24k);
-  if (stereo48k.length === 0) return;
-
-  state.totalAudioReceived += pcm24k.length;
-  state.lastAudioChunkAt = Date.now();
+/**
+ * Write upsampled 48kHz stereo PCM directly to the active PassThrough stream.
+ */
+function writeToPlaybackStream(state, stereo48k) {
+  if (!state.isRunning || !stereo48k || stereo48k.length === 0) return;
 
   if (
     !state.playbackStream ||
@@ -310,6 +319,79 @@ function pushAudioToPlayback(state, pcm24k) {
   } catch (err) {
     getLogger(state.guildId).error(`❌ [Live Translate] stream write error: ${err.message}`);
   }
+}
+
+/**
+ * Release and play all audio chunks that were held while the user was speaking.
+ */
+function flushGatedPlayback(state) {
+  if (state.gatedPlaybackTimer) {
+    clearTimeout(state.gatedPlaybackTimer);
+    state.gatedPlaybackTimer = null;
+  }
+
+  if (!state.gatedPlaybackQueue || state.gatedPlaybackQueue.length === 0) return;
+
+  const queue = state.gatedPlaybackQueue;
+  state.gatedPlaybackQueue = [];
+  state.lastAudioChunkAt = Date.now();
+
+  getLogger(state.guildId).debug(`▶️ [Live Translate] Turn-Gated Playback released (${queue.length} chunks) — speaker paused`);
+
+  for (const chunk of queue) {
+    writeToPlaybackStream(state, chunk);
+  }
+}
+
+/**
+ * Schedule release of gated audio once the speaker has paused for at least SPEAKER_PAUSE_THRESHOLD_MS.
+ */
+function scheduleGatedPlaybackFlush(state) {
+  if (state.gatedPlaybackTimer) return;
+
+  const elapsed = Date.now() - (state.lastUserSpeechTime || 0);
+  const remaining = Math.max(25, SPEAKER_PAUSE_THRESHOLD_MS - elapsed + 25);
+
+  state.gatedPlaybackTimer = setTimeout(() => {
+    state.gatedPlaybackTimer = null;
+    const now = Date.now();
+    if (now - (state.lastUserSpeechTime || 0) >= SPEAKER_PAUSE_THRESHOLD_MS) {
+      flushGatedPlayback(state);
+    } else {
+      scheduleGatedPlaybackFlush(state);
+    }
+  }, remaining);
+}
+
+/**
+ * Push translated 24kHz audio from Gemini into the playback engine.
+ * Uses Turn-Gated Playback: holds audio in memory while the user is actively
+ * speaking so the bot NEVER talks over the speaker. Plays immediately when the user pauses.
+ */
+function pushAudioToPlayback(state, pcm24k) {
+  if (!state.isRunning || !pcm24k || pcm24k.length === 0) return;
+
+  const stereo48k = upsample24kTo48kStereo(state, pcm24k);
+  if (stereo48k.length === 0) return;
+
+  state.totalAudioReceived += pcm24k.length;
+  state.lastAudioChunkAt = Date.now();
+
+  const isSpeaking = (Date.now() - (state.lastUserSpeechTime || 0)) < SPEAKER_PAUSE_THRESHOLD_MS;
+
+  if (isSpeaking) {
+    // Speaker is actively talking — gate audio in memory so the speaker is never interrupted
+    if (!state.gatedPlaybackQueue) state.gatedPlaybackQueue = [];
+    state.gatedPlaybackQueue.push(stereo48k);
+    scheduleGatedPlaybackFlush(state);
+    return;
+  }
+
+  // Speaker has paused — flush any previously gated chunks first
+  flushGatedPlayback(state);
+
+  // Send current chunk directly to stream
+  writeToPlaybackStream(state, stereo48k);
 }
 
 function flushStreamingBuffer(state) {
@@ -887,6 +969,13 @@ function startInputPacer(state) {
         sendAudioToSession(state, SILENCE_CHUNK_16K);
       }
     }
+
+    // 3. Release any turn-gated playback if speaker has paused >= SPEAKER_PAUSE_THRESHOLD_MS
+    if (state.gatedPlaybackQueue && state.gatedPlaybackQueue.length > 0) {
+      if (now - (state.lastUserSpeechTime || 0) >= SPEAKER_PAUSE_THRESHOLD_MS) {
+        flushGatedPlayback(state);
+      }
+    }
   }, 100);
 }
 
@@ -1078,6 +1167,8 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
       playbackStream: null,
       playbackMonitorInterval: null,
       inputPacerInterval: null,
+      gatedPlaybackQueue: [],
+      gatedPlaybackTimer: null,
       activeStreams: new Map(),
       translatedChunks: [],
       translatedChunksSize: 0,
