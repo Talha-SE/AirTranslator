@@ -706,17 +706,28 @@ class TurnArbiter {
       clearTimeout(this.decisionTimer);
       this.decisionTimer = null;
     }
+
+    // If switching winners mid-turn, purge any audio already queued by the other session
+    // so both languages are NEVER played in the same turn!
+    if (this.activeWinner && this.activeWinner !== sessionId) {
+      if (this.state.gatedPlaybackQueue) {
+        this.state.gatedPlaybackQueue = [];
+      }
+      this.log.info(`🧹 [TurnArbiter] Purged previous winner (${this.activeWinner}) queue before electing ${sessionId}`);
+    }
+
     this.activeWinner = sessionId;
     this.lastWinner = sessionId;
     this.lastWinnerAudioAt = Date.now();
 
     const winner = this.sessions[sessionId];
-    const loser = this.sessions[this.getOtherId(sessionId)];
-    loser.buffer = [];
+    const otherId = this.getOtherId(sessionId);
+    const loser = this.sessions[otherId];
+    loser.buffer = []; // Permanently discard loser's audio
 
     this.log.info(`🎯 [TurnArbiter] ${sessionId} ELECTED (${reason}) → translating to ${winner.targetLang}`);
 
-    // Flush buffered audio chunks to continuous playback
+    // Flush buffered audio chunks from the single elected winner
     for (const chunk of winner.buffer) {
       pushAudioToPlayback(this.state, chunk);
     }
@@ -727,7 +738,7 @@ class TurnArbiter {
     const s = this.sessions[sessionId];
     if (!s) return;
 
-    this.resetTurnTimeout(900);
+    this.resetTurnTimeout(1200);
 
     // Check if this session was already identified as echoing
     const refInput = this.getReferenceInputText(sessionId);
@@ -743,8 +754,10 @@ class TurnArbiter {
       if (this.activeWinner === sessionId) {
         this.lastWinnerAudioAt = Date.now();
         pushAudioToPlayback(this.state, pcmBuffer);
+      } else {
+        // Drop audio from the loser session — keep buffer empty so it can never leak audio
+        s.buffer = [];
       }
-      // Drop audio from the non-elected session
       return;
     }
 
@@ -763,14 +776,22 @@ class TurnArbiter {
   }
 
   handleTurnComplete(sessionId) {
-    if (!this.activeWinner || this.activeWinner === sessionId) {
-      this.resetTurnTimeout(300);
+    if (this.activeWinner && this.activeWinner !== sessionId) {
+      // Discard turnComplete from non-elected loser session
+      return;
     }
+    this.resetTurnTimeout(1200);
   }
 
-  resetTurnTimeout(delayMs = 900) {
+  resetTurnTimeout(delayMs = 1200) {
     if (this.turnTimeout) clearTimeout(this.turnTimeout);
     this.turnTimeout = setTimeout(() => {
+      // Do not end turn while user is still speaking
+      const sinceSpeech = Date.now() - (this.state.lastUserSpeechTime || 0);
+      if (sinceSpeech < 1000) {
+        this.resetTurnTimeout(1000 - sinceSpeech + 200);
+        return;
+      }
       this.endTurn();
     }, delayMs);
   }
