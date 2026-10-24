@@ -1376,7 +1376,7 @@ client.on(Events.InteractionCreate, async interaction => {
                     }
 
                     // Content
-                    containerComponents.push({ type: 10, content: broadcastData.content });
+                    containerComponents.push({ type: 10, content: (broadcastData.content || "").replace(/\r?\n/g, "  \n") });
 
                     // Flag buttons at bottom
                     for (const btn of flagButtons) {
@@ -1557,7 +1557,7 @@ client.on(Events.InteractionCreate, async interaction => {
                     }
 
                     // Translated content
-                    containerComponents.push({ type: 10, content: translatedContent });
+                    containerComponents.push({ type: 10, content: (translatedContent || "").replace(/\r?\n/g, "  \n") });
 
                     // Flag buttons at bottom
                     for (const btn of flagButtons) {
