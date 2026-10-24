@@ -236,18 +236,8 @@ module.exports = {
                 .setDescription(
                     `The bot is now live in **${voiceChannel.name}** and translating audio.\n\n` +
                     `🌐 **${sourceLang}** → **${targetLang}**\n` +
-                    `🤖 **Model:** \`${settings.model || 'gemini-3.8-live'}\`\n` +
                     `🎤 Use \`/call action:stop\` to disconnect.`
                 )
-                .addFields({
-                    name: "💡 Tip: Don't want to hear the bot while you speak?",
-                    value:
-                        'Enable Discord **Attenuation** so the bot automatically lowers its volume for you while your mic is active:\n' +
-                        '1. Open **User Settings** ⚙️ (bottom-left) → **Voice & Video**\n' +
-                        '2. Scroll down to **Attenuation** and set the slider to **90%**\n' +
-                        '3. Check **`When I speak`**\n' +
-                        '*(This lowers the bot to 10% volume for you only, without affecting other listeners!)*'
-                })
                 .setTimestamp();
 
             await interaction.editReply({ embeds: [successEmbed] });

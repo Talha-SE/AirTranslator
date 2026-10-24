@@ -878,26 +878,6 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
     state.voiceStateHandler = voiceStateHandler;
     log.info('✅ Voice state listener registered — will subscribe new joiners automatically');
 
-    // Post active notification with Attenuation tip into voice channel text chat
-    const voiceChan = client.guilds.cache.get(guildId)?.channels.cache.get(voiceChannelId);
-    if (voiceChan && voiceChan.isTextBased()) {
-      const tipEmbed = new EmbedBuilder()
-        .setColor(0x22C55E)
-        .setTitle('🎙️ Voice Call Translation Active')
-        .setDescription(
-          `**Translating audio:** ${sourceLanguage || 'Auto-detect'} ➔ **${targetLanguage}**\n` +
-          `🤖 **Model:** \`${modelId || DEFAULT_MODEL}\`\n\n` +
-          `💡 **Speaker Tip (Lower bot volume while talking):**\n` +
-          `If you don't want to hear the bot speaking in your ear while you talk, enable Discord **Attenuation**:\n` +
-          `1. Open **User Settings** ⚙️ (bottom-left) → **Voice & Video**\n` +
-          `2. Scroll down to **Attenuation** and set the slider to **90%**\n` +
-          `3. Check the box **\`When I speak\`**\n\n` +
-          `*(This automatically drops the bot to 10% volume for you only, without affecting other listeners!)*`
-        )
-        .setTimestamp();
-      try { await voiceChan.send({ embeds: [tipEmbed] }); } catch (e) { /* ignore */ }
-    }
-
     // Update database
     await VoiceCallTranslation.findOneAndUpdate(
       { guildId },
