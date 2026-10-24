@@ -1405,6 +1405,8 @@ client.on(Events.InteractionCreate, async interaction => {
             // Handle Broadcast Language flag click — translate and edit the SAME message
             if (customId.startsWith('tfl:')) {
                 try {
+                    // Defer immediately to prevent Discord's 3-second interaction timeout
+                    await interaction.deferUpdate();
                     const parts = customId.split(':');
                     const guildId = parts[1];
                     const messageId = parts[2];
@@ -1479,7 +1481,7 @@ client.on(Events.InteractionCreate, async interaction => {
                     }
 
                     if (!broadcastData?.content) {
-                        await interaction.update({
+                        await interaction.editReply({
                             flags: 32768,
                             components: [{ type: 17, components: [{ type: 10, content: '❌ Could not read the original message content.' }] }]
                         });
@@ -1496,7 +1498,7 @@ client.on(Events.InteractionCreate, async interaction => {
                         'english',
                         false,
                         undefined,
-                        'mistral-small-latest'
+                        'mistral-code-latest'
                     );
 
                     // Re-build flag buttons so user can translate to another language
@@ -1549,7 +1551,7 @@ client.on(Events.InteractionCreate, async interaction => {
                             'english',
                             false,
                             undefined,
-                            'mistral-small-latest'
+                            'mistral-code-latest'
                         );
                         containerComponents.push({ type: 10, content: `**${translatedTitle}**` });
                     }
@@ -1566,7 +1568,7 @@ client.on(Events.InteractionCreate, async interaction => {
                     containerComponents.unshift({ type: 10, content: `🌐 **Click another flag to translate**` });
 
                     // Update the SAME message in-place
-                    await interaction.update({
+                    await interaction.editReply({
                         flags: 32768,
                         components: [{
                             type: 17,
@@ -1576,7 +1578,7 @@ client.on(Events.InteractionCreate, async interaction => {
                 } catch (err) {
                     logger.warn('translate_broadcast_lang handler error', { error: err?.message || err });
                     try {
-                        await interaction.update({
+                        await interaction.editReply({
                             flags: 32768,
                             components: [{ type: 17, components: [{ type: 10, content: '❌ Translation failed. Please try again.' }] }]
                         });
