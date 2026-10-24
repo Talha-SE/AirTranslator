@@ -422,6 +422,30 @@ function isSilentPcmChunk(pcmBuffer, threshold = 220, minActiveSamples = 12) {
   return true;
 }
 
+function detectScript(text) {
+  if (!text) return null;
+  // Arabic / Urdu / Persian script
+  if (/[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]/u.test(text)) return 'arabic';
+  // Devanagari (Hindi, etc.)
+  if (/[\u0900-\u097F]/u.test(text)) return 'devanagari';
+  // Cyrillic (Russian, Ukrainian, etc.)
+  if (/[\u0400-\u04FF]/u.test(text)) return 'cyrillic';
+  // CJK (Chinese, Japanese, Korean)
+  if (/[\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]/u.test(text)) return 'cjk';
+  // Latin (English, Spanish, French, German, Italian, etc.)
+  if (/[a-zA-Z]/u.test(text)) return 'latin';
+  return null;
+}
+
+function getExpectedScriptForLang(langCode) {
+  const norm = normalizeLang(langCode);
+  if (['ur', 'ar', 'fa'].includes(norm)) return 'arabic';
+  if (['hi', 'mr', 'ne'].includes(norm)) return 'devanagari';
+  if (['ru', 'uk', 'bg'].includes(norm)) return 'cyrillic';
+  if (['zh', 'ja', 'ko'].includes(norm)) return 'cjk';
+  return 'latin';
+}
+
 function isTextEcho(inputText, outputText) {
   if (!inputText || !outputText) return false;
   const normIn = inputText.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, '').replace(/\s+/g, ' ').trim();
@@ -486,6 +510,33 @@ class TurnArbiter {
     return s?.inputText || other?.inputText || '';
   }
 
+  getInferredSpokenLanguage() {
+    const s1 = this.sessions['AI-1'];
+    const s2 = this.sessions['AI-2'];
+
+    // 1. Explicit languageCode from Gemini transcription
+    if (s1.detectedLang) return s1.detectedLang;
+    if (s2.detectedLang) return s2.detectedLang;
+
+    // 2. Script detection from input text (e.g. Urdu/Arabic script vs Latin English script)
+    const text1 = s1.inputText || '';
+    const text2 = s2.inputText || '';
+    const combinedInput = (text1 + ' ' + text2).trim();
+
+    if (combinedInput) {
+      const script1 = getExpectedScriptForLang(this.lang1);
+      const script2 = getExpectedScriptForLang(this.lang2);
+
+      if (script1 !== script2) {
+        const textScript = detectScript(combinedInput);
+        if (textScript === script1) return this.lang1;
+        if (textScript === script2) return this.lang2;
+      }
+    }
+
+    return null;
+  }
+
   handleInputTranscription(sessionId, trans) {
     const s = this.sessions[sessionId];
     if (!s) return;
@@ -494,8 +545,29 @@ class TurnArbiter {
 
     const detected = trans.languageCode ? normalizeLang(trans.languageCode) : null;
 
+    if (trans.text) s.inputText += (s.inputText ? ' ' : '') + trans.text;
+    // Only trust detectedLang if it matches one of the two configured languages
+    if (detected && (detected === this.lang1 || detected === this.lang2)) {
+      s.detectedLang = detected;
+    }
+
+    // Dynamic anti-echo correction:
+    // If activeWinner has targetLang === detected, it would translate to the SAME language the speaker spoke!
+    // Correct it immediately by switching to the other session before playback starts!
+    if (
+      this.activeWinner &&
+      detected &&
+      detected === this.sessions[this.activeWinner].targetLang
+    ) {
+      const otherId = this.getOtherId(this.activeWinner);
+      this.log.info(`🔄 [TurnArbiter] Anti-echo correction: speaker spoke ${detected} (same as ${this.activeWinner} target). Switching to ${otherId}!`);
+      this.activeWinner = null;
+      this.electWinner(otherId, 'same-language correction');
+      return;
+    }
+
     // If an active turn finished its audio > 350ms ago and the opposite language is now spoken,
-    // immediately reset the turn so the new speaker is translated without delay.
+    // reset turn so the new speaker is translated without delay.
     if (
       this.activeWinner &&
       Date.now() - this.lastWinnerAudioAt > 350 &&
@@ -503,12 +575,6 @@ class TurnArbiter {
       detected === this.sessions[this.activeWinner].targetLang
     ) {
       this.endTurn();
-    }
-
-    if (trans.text) s.inputText += (s.inputText ? ' ' : '') + trans.text;
-    // Only trust detectedLang if it matches one of the two configured languages
-    if (detected && (detected === this.lang1 || detected === this.lang2)) {
-      s.detectedLang = detected;
     }
 
     this.tryDecide();
@@ -535,7 +601,8 @@ class TurnArbiter {
 
   /**
    * Attempt to elect a winner among sessions that actually have audio buffered.
-   * Never elects a session with 0 audio chunks unless it is currently receiving audio.
+   * Enforces strict disqualification: never elects a session whose target language
+   * matches the spoken input language (preventing same-language echo).
    */
   tryDecide(forceFallback = false) {
     if (this.activeWinner) return;
@@ -547,47 +614,89 @@ class TurnArbiter {
 
     if (!hasAudio1 && !hasAudio2) return;
 
-    // Determine if language detection or echo detection clearly points to AI-1 or AI-2
-    const detectedSpokenLang = s1.detectedLang || s2.detectedLang;
+    const detectedSpokenLang = this.getInferredSpokenLanguage();
     const refIn1 = this.getReferenceInputText('AI-1');
     const refIn2 = this.getReferenceInputText('AI-2');
 
-    const s1Verified =
-      (detectedSpokenLang === this.lang2) ||
-      s2.isEcho ||
-      Boolean(refIn1 && s1.outputText && !isTextEcho(refIn1, s1.outputText));
+    // Rule: AI-1 translates TO lang1. If spoken is lang1, AI-1 is DISQUALIFIED (would echo).
+    // Rule: AI-2 translates TO lang2. If spoken is lang2, AI-2 is DISQUALIFIED (would echo).
+    const s1Disqualified = (detectedSpokenLang === this.lang1) || s1.isEcho;
+    const s2Disqualified = (detectedSpokenLang === this.lang2) || s2.isEcho;
 
-    const s2Verified =
-      (detectedSpokenLang === this.lang1) ||
-      s1.isEcho ||
-      Boolean(refIn2 && s2.outputText && !isTextEcho(refIn2, s2.outputText));
-
-    if (s1Verified && !s2Verified) {
-      s2.buffer = [];
-      if (hasAudio1) {
-        this.electWinner('AI-1', 'verified translator');
+    if (s1Disqualified && !s2Disqualified) {
+      s1.buffer = [];
+      if (hasAudio2) {
+        this.electWinner('AI-2', `spoken=${detectedSpokenLang || 'echo'} (disqualified AI-1)`);
       }
       return;
     }
-    if (s2Verified && !s1Verified) {
-      s1.buffer = [];
-      if (hasAudio2) {
-        this.electWinner('AI-2', 'verified translator');
+
+    if (s2Disqualified && !s1Disqualified) {
+      s2.buffer = [];
+      if (hasAudio1) {
+        this.electWinner('AI-1', `spoken=${detectedSpokenLang || 'echo'} (disqualified AI-2)`);
       }
+      return;
+    }
+
+    // Verified by detected spoken language:
+    // Spoken is lang2 (e.g. Urdu) -> AI-1 translates to lang1 (English)
+    if (detectedSpokenLang === this.lang2 && hasAudio1) {
+      s2.buffer = [];
+      this.electWinner('AI-1', `spoken is ${this.lang2} → translating to ${this.lang1}`);
+      return;
+    }
+
+    // Spoken is lang1 (e.g. English) -> AI-2 translates to lang2 (Urdu)
+    if (detectedSpokenLang === this.lang1 && hasAudio2) {
+      s1.buffer = [];
+      this.electWinner('AI-2', `spoken is ${this.lang1} → translating to ${this.lang2}`);
+      return;
+    }
+
+    // Verified by output text difference (non-echo):
+    const s1Translating = Boolean(refIn1 && s1.outputText && !isTextEcho(refIn1, s1.outputText));
+    const s2Translating = Boolean(refIn2 && s2.outputText && !isTextEcho(refIn2, s2.outputText));
+
+    if (s1Translating && !s2Translating && hasAudio1) {
+      s2.buffer = [];
+      this.electWinner('AI-1', 'AI-1 verified translating');
+      return;
+    }
+    if (s2Translating && !s1Translating && hasAudio2) {
+      s1.buffer = [];
+      this.electWinner('AI-2', 'AI-2 verified translating');
       return;
     }
 
     if (forceFallback) {
-      // If only one session produced non-echo audio during the decision window, elect it
-      if (hasAudio1 && !hasAudio2) {
-        this.electWinner('AI-1', 'single audio producer');
+      // If one session produced audio and the other didn't (echoTargetLanguage:false suppressed the loser)
+      if (hasAudio1 && !hasAudio2 && !s1Disqualified) {
+        this.electWinner('AI-1', 'single audio producer (echoTargetLanguage suppressed AI-2)');
         return;
       }
-      if (hasAudio2 && !hasAudio1) {
-        this.electWinner('AI-2', 'single audio producer');
+      if (hasAudio2 && !hasAudio1 && !s2Disqualified) {
+        this.electWinner('AI-2', 'single audio producer (echoTargetLanguage suppressed AI-1)');
         return;
       }
-      const pick = hasAudio1 && hasAudio2 ? (this.lastWinner || 'AI-1') : (hasAudio1 ? 'AI-1' : 'AI-2');
+
+      // If both have audio: compare buffer volume / disqualifications
+      if (hasAudio1 && hasAudio2) {
+        if (!s1Disqualified && s2Disqualified) {
+          this.electWinner('AI-1', 'AI-2 disqualified');
+          return;
+        }
+        if (!s2Disqualified && s1Disqualified) {
+          this.electWinner('AI-2', 'AI-1 disqualified');
+          return;
+        }
+        // Pick session with longer audio buffer (translating session produces full audio stream)
+        const pick = s2.buffer.length > s1.buffer.length ? 'AI-2' : 'AI-1';
+        this.electWinner(pick, 'buffer volume fallback');
+        return;
+      }
+
+      const pick = hasAudio1 ? 'AI-1' : 'AI-2';
       this.electWinner(pick, 'fallback timeout');
     }
   }
@@ -643,12 +752,13 @@ class TurnArbiter {
     s.buffer.push(pcmBuffer);
     this.tryDecide(false);
 
-    // If still undecided, start a brief 140ms decision window so transcription/other session can arrive
+    // 450ms decision window allows Gemini language detection and transcription to arrive
+    // (Turn-Gated Playback holds audio while user speaks anyway, so this causes zero listener delay)
     if (!this.activeWinner && !this.decisionTimer) {
       this.decisionTimer = setTimeout(() => {
         this.decisionTimer = null;
         this.tryDecide(true);
-      }, 140);
+      }, 450);
     }
   }
 
