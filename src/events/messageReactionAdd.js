@@ -95,7 +95,7 @@ async function translatePremiumMessage(serverId) {
             'en',
             false,
             undefined,
-            'mistral-medium-2508',
+            undefined,
             'premium-button-reaction',
             { forceEscapedLineBreaks: true }
         );
@@ -172,7 +172,7 @@ async function translateLimitReachedMessage(serverId, freeTranslationLimit) {
             'en',
             false,
             undefined,
-            'mistral-medium-2508',
+            undefined,
             'limit-message-reaction'
         );
 
@@ -299,7 +299,7 @@ You'll be redirected to the Top.gg bot page 🚀`;
             'en',
             false,
             undefined,
-            'mistral-medium-2508',
+            undefined,
             'vote-button-reaction',
             { forceEscapedLineBreaks: true }
         );
