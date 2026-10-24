@@ -243,8 +243,9 @@ function startContinuousPlaybackStream(state) {
   const resource = createAudioResource(stream, { inputType: StreamType.Raw });
   state.audioPlayer.play(resource);
 
-  // 40ms monitor prevents mid-sentence underruns during network jitter and
-  // closes the stream cleanly once the utterance finishes draining.
+  // Monitor idle timeout after Gemini finishes sending audio chunks.
+  // Once the utterance is complete and no new chunks arrive for PLAYBACK_IDLE_CLOSE_MS,
+  // append a short silence tail (to prevent Opus truncation) and close the stream cleanly.
   state.playbackMonitorInterval = setInterval(() => {
     if (!state.isRunning || state.playbackStream !== stream || stream.destroyed || stream.writableEnded) {
       if (state.playbackMonitorInterval) {
@@ -255,27 +256,9 @@ function startContinuousPlaybackStream(state) {
     }
 
     const elapsedSinceChunk = Date.now() - (state.lastAudioChunkAt || 0);
-    const buffered = stream.readableLength;
 
-    if (elapsedSinceChunk < PLAYBACK_IDLE_CLOSE_MS) {
-      // Utterance is still active — if buffer runs below 40ms (7680B) due to network jitter,
-      // inject a smooth 40ms comfort frame so the Opus encoder never starves or stutters.
-      if (buffered < 7680) {
-        const comfort = Buffer.alloc(7680);
-        if (state.lastUpsampleSample) {
-          // Smoothly decay last sample to 0 over the first 16 samples to avoid any click
-          let s = state.lastUpsampleSample;
-          for (let i = 0; i < 16; i++) {
-            s = (s * 3) >> 2;
-            comfort.writeInt16LE(s, i * 4);
-            comfort.writeInt16LE(s, i * 4 + 2);
-          }
-          state.lastUpsampleSample = 0;
-        }
-        try { stream.write(comfort); } catch (e) { /* ignore */ }
-      }
-    } else if (buffered === 0) {
-      // Utterance finished and stream buffer has completely drained — append silence tail and close
+    if (elapsedSinceChunk >= PLAYBACK_IDLE_CLOSE_MS) {
+      // Utterance finished and no new audio received — append small silence tail and close cleanly
       try {
         const tailSamples = Math.floor(PCM_SAMPLE_RATE * (SILENCE_TAIL_MS / 1000));
         stream.write(Buffer.alloc(tailSamples * 4));
@@ -288,7 +271,7 @@ function startContinuousPlaybackStream(state) {
         state.playbackMonitorInterval = null;
       }
     }
-  }, 40);
+  }, 100);
 }
 
 function stopContinuousPlaybackStream(state) {
