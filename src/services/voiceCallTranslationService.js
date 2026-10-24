@@ -75,7 +75,7 @@ const DISCORD_FRAME_SIZE = 960;    // 20ms at 48kHz
 const GEMINI_LIVE_MODELS = {
   [GEMINI_38_LIVE_MODEL_ID]: {
     modelId: GEMINI_38_LIVE_MODEL_ID,
-    label: 'Gemini 3.8 Live',
+    label: '3.8 Live',
     sampleRate: GEMINI_INPUT_RATE,
     encoding: 'LINEAR16',
     supportsBidi: true,
@@ -83,7 +83,7 @@ const GEMINI_LIVE_MODELS = {
   },
   [GEMINI_38_EXTENDED_THINKING_MODEL_ID]: {
     modelId: GEMINI_38_EXTENDED_THINKING_MODEL_ID,
-    label: 'Gemini 3.8 Live Extended Thinking',
+    label: '3.8 Live Thinking',
     sampleRate: GEMINI_INPUT_RATE,
     encoding: 'LINEAR16',
     supportsBidi: true,
@@ -1595,9 +1595,9 @@ async function connectGeminiSession(state) {
   log.info(`📝 System instruction set: ${getLanguageName(state.sourceLanguage)} ↔ ${getLanguageName(state.targetLanguage)}`);
 
   const modeLabel = isGemini38Extended
-    ? 'Gemini 3.8 Live Extended Thinking'
+    ? '3.8 Live Thinking'
     : isGemini38Live
-    ? 'Gemini 3.8 Live'
+    ? '3.8 Live'
     : isNativeAudio
     ? 'Native Audio batch'
     : 'Flash Live turn-based';
