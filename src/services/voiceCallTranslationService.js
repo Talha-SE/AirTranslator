@@ -69,6 +69,8 @@ const FLASH_MODEL_ID = 'gemini-3.1-flash-live-preview';
 const NATIVE_AUDIO_MODEL_ID = 'gemini-2.5-flash-native-audio-preview-12-2025';
 const GEMINI_INPUT_RATE = 16000;  // Gemini accepts 16kHz input
 const GEMINI_OUTPUT_RATE = 24000; // Gemini outputs translated audio at 24kHz
+const PCM_SAMPLE_RATE = 48000;     // Discord audio sample rate
+const DISCORD_FRAME_SIZE = 960;    // 20ms at 48kHz
 
 const GEMINI_LIVE_MODELS = {
   [GEMINI_38_LIVE_MODEL_ID]: {
@@ -160,8 +162,6 @@ const DEFAULT_MODEL = GEMINI_38_LIVE_MODEL_ID;
 /** Handled by liveTranslateService.js — continuous direct stream, no VAD/instructions */
 const LIVE_TRANSLATE_MODEL_ID = 'gemini-3.5-live-translate-preview';
 const OPUS_FRAME_DURATION_MS = 20;
-const PCM_SAMPLE_RATE = 48000;
-const DISCORD_FRAME_SIZE = 960; // 20ms at 48kHz
 
 /** Maximum translated audio buffer size (~20 minutes at 24kHz 16-bit) */
 const MAX_BUFFER_SIZE = GEMINI_OUTPUT_RATE * 2 * 1200; // ~57.6MB
