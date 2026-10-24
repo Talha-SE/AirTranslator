@@ -1057,7 +1057,12 @@ COMPLETE TRANSLATION RULE (MANDATORY):
 
 CONVERSATIONAL CHAT & IDIOMATIC FLUENCY (MANDATORY):
 - Translate naturally into fluent, modern conversational chat as used by native speakers.
-- Adapt idioms, colloquialisms, and casual phrasing to their intended conversational meaning rather than literal word-by-word translation.
+- DEFAULT CASUAL FORMALITY: In European languages (German, Spanish, French, Italian, Portuguese, etc.), default to informal address (e.g. German "du/ihr", Spanish "tú", French "tu") rather than formal address ("Sie", "Usted", "Vous").
+- MODERN SLANG & IDIOMATIC MEANING: Interpret modern chat slang by its intended meaning rather than literal word-by-word translation:
+  * "fire" / "lit" = amazing / awesome / crazy good (never translate as literal flames, fire, or fancy)
+  * "I can't lie" / "not gonna lie" / "ngl" = honestly / for real (never translate as literal deceit or lying)
+  * "hop on" = jump into / play together
+  * "insane" / "crazy" = remarkably impressive or fast
 - In East Asian languages (Korean, Japanese, Chinese), avoid unnatural first-person subject pronouns (such as literal "I" / "나는" / "저는" / "私は") when obvious from context, and use natural conversational sentence endings instead of stiff textbook grammar.
 
 CRITICAL SPACING & LINK RULES:
@@ -1593,7 +1598,12 @@ COMPLETE TRANSLATION RULE (MANDATORY — applies to EVERY target language):
 
 CONVERSATIONAL CHAT & IDIOMATIC FLUENCY (MANDATORY):
 - Translate naturally into fluent, modern conversational chat as used by native speakers.
-- Adapt idioms, colloquialisms, and casual phrasing to their intended conversational meaning rather than literal word-by-word translation.
+- DEFAULT CASUAL FORMALITY: In European languages (German, Spanish, French, Italian, Portuguese, etc.), default to informal address (e.g. German "du/ihr", Spanish "tú", French "tu") rather than formal address ("Sie", "Usted", "Vous").
+- MODERN SLANG & IDIOMATIC MEANING: Interpret modern chat slang by its intended meaning rather than literal word-by-word translation:
+  * "fire" / "lit" = amazing / awesome / crazy good (never translate as literal flames, fire, or fancy)
+  * "I can't lie" / "not gonna lie" / "ngl" = honestly / for real (never translate as literal deceit or lying)
+  * "hop on" = jump into / play together
+  * "insane" / "crazy" = remarkably impressive or fast
 - In East Asian languages (Korean, Japanese, Chinese), avoid unnatural first-person subject pronouns (such as literal "I" / "나는" / "저는" / "私は") when obvious from context, and use natural conversational sentence endings instead of stiff textbook grammar.`;
 
         if (useToneUnderstanding) {
