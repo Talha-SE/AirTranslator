@@ -106,10 +106,17 @@ const GEMINI_LIVE_MODELS = {
 };
 
 /** Silence duration before considering speech ended (ms) */
-const SILENCE_DURATION_MS = 1100; // 1.1s silence = end of utterance (reduced from 2s for faster response)
+const SILENCE_DURATION_MS = 750; // 750ms silence = end of utterance
 
-/** Turn-based models use 1.5s silence — faster response, still filters natural pauses */
-const FLASH_SILENCE_DURATION_MS = 1500;
+/** Turn-based models use 750ms silence for snappy response without cutting off natural pauses */
+const FLASH_SILENCE_DURATION_MS = 750;
+
+/** Progressive input chunk duration in ms (audio streamed while user speaks) */
+const INPUT_CHUNK_MS = 400; // 400ms chunks (38,400 B at 48kHz mono)
+const INPUT_CHUNK_BYTES_48K = PCM_SAMPLE_RATE * 2 * (INPUT_CHUNK_MS / 1000);
+
+/** Concise silence tail appended to trigger Gemini Live VAD upon speech end */
+const INPUT_SILENCE_TAIL_MS = 350; // 350ms at 16kHz
 
 // ==============================
 // Gemini Voices Configuration
@@ -1102,10 +1109,9 @@ async function setupUserStream(state, userId, source = 'direct') {
     decoder,
     totalBytes: 0,
     audioStream,
-    pcmChunks: [],
+    pcmAccumulator: Buffer.alloc(0),
     username,
     flushInterval: null,
-    lastFlushIndex: 0,
     subscribedAt: Date.now(),
     subscribeSource: source,
     utteranceCount: 0,
@@ -1113,36 +1119,25 @@ async function setupUserStream(state, userId, source = 'direct') {
   state.activeStreams.set(userId, streamInfo);
 
   const pcmStream = audioStream.pipe(decoder);
-  const pcmChunks = streamInfo.pcmChunks;
   let totalBytes = 0;
 
   pcmStream.on('data', (chunk) => {
-    pcmChunks.push(chunk);
     totalBytes += chunk.length;
     state.lastActivityTime = Date.now();
-  });
+    streamInfo.pcmAccumulator = Buffer.concat([streamInfo.pcmAccumulator, chunk]);
 
-  // Turn-based mode: periodic force-flush prevents PCM buffer bloat on long speech
-  streamInfo.flushInterval = setInterval(async () => {
-    if (pcmChunks.length > streamInfo.lastFlushIndex && state.geminiSession && state.isRunning) {
-      const newChunks = pcmChunks.slice(streamInfo.lastFlushIndex);
-      streamInfo.lastFlushIndex = pcmChunks.length;
-      const buffer = Buffer.concat(newChunks);
-      const durationMs = Math.round((buffer.length / 2) / PCM_SAMPLE_RATE * 1000);
-      log.debug(`⏰ ${username}: Force-flushing ${(buffer.length / 1024).toFixed(1)} KB (${durationMs}ms)`);
-      // Prune old chunks to prevent unbounded growth
-      if (streamInfo.lastFlushIndex > 20) {
-        pcmChunks.splice(0, streamInfo.lastFlushIndex);
-        streamInfo.lastFlushIndex = pcmChunks.length;
-      }
-      const downsampled = downsamplePcm(buffer, PCM_SAMPLE_RATE, GEMINI_INPUT_RATE);
-      if (downsampled.length > 0) {
+    // Progressively stream audio in 400ms chunks as user speaks
+    while (streamInfo.pcmAccumulator.length >= INPUT_CHUNK_BYTES_48K) {
+      const block = streamInfo.pcmAccumulator.subarray(0, INPUT_CHUNK_BYTES_48K);
+      streamInfo.pcmAccumulator = streamInfo.pcmAccumulator.subarray(INPUT_CHUNK_BYTES_48K);
+      const downsampled = downsamplePcm(block, PCM_SAMPLE_RATE, GEMINI_INPUT_RATE);
+      if (downsampled.length > 0 && state.geminiSession && state.isRunning) {
         sendChunkToGemini(state, downsampled).catch((err) => {
-          log.warn(`⚠️ ${username}: Force-flush send error: ${err.message}`);
+          log.warn(`⚠️ ${username}: Progressive chunk send error: ${err.message}`);
         });
       }
     }
-  }, TURN_BASED_FLUSH_INTERVAL_MS);
+  });
 
   pcmStream.on('end', async () => {
     const info = state.activeStreams.get(userId);
@@ -1158,7 +1153,7 @@ async function setupUserStream(state, userId, source = 'direct') {
     }
 
     // Input diagnostics: no PCM data at all
-    if (pcmChunks.length === 0 || totalBytes === 0) {
+    if (totalBytes === 0) {
       log.warn(`🔇 ${username}: Speech ended but NO PCM received — likely Discord client input/mic issue (source: ${streamInfo.subscribeSource})`);
       scheduleUserStreamRecovery(state, userId, 'empty-audio');
       return;
@@ -1170,43 +1165,32 @@ async function setupUserStream(state, userId, source = 'direct') {
       return;
     }
 
-    const startIndex = info?.lastFlushIndex || 0;
-    if (startIndex >= pcmChunks.length) {
-      log.debug(`⏹️ ${username}: No new audio since last stream flush — skipping final send`);
-      return;
-    }
-
-    const finalChunks = pcmChunks.slice(startIndex);
-    const fullUtterance = Buffer.concat(finalChunks);
-    const durationMs = Math.round((fullUtterance.length / 2) / PCM_SAMPLE_RATE * 1000);
-
+    const durationMs = Math.round((totalBytes / 2) / PCM_SAMPLE_RATE * 1000);
     if (durationMs < 50) {
       log.debug(`⏹️ ${username}: Audio chunk too short/empty (${durationMs}ms), skipping`);
       return;
     }
 
-    // === Downsample once for Gemini ===
-    const downsampled = downsamplePcm(fullUtterance, PCM_SAMPLE_RATE, GEMINI_INPUT_RATE);
-    if (downsampled.length === 0) {
-      log.warn(`⚠️ ${username}: Downsampled audio empty, skipping`);
-      return;
-    }
-
     streamInfo.utteranceCount++;
-    log.info(`⏹️ ${username}: Utterance #${streamInfo.utteranceCount} ended — ${(fullUtterance.length / 1024).toFixed(1)} KB PCM, ${durationMs}ms (source: ${streamInfo.subscribeSource})`);
+    log.info(`⏹️ ${username}: Utterance #${streamInfo.utteranceCount} ended — ${(totalBytes / 1024).toFixed(1)} KB PCM, ${durationMs}ms (streamed live + ${INPUT_SILENCE_TAIL_MS}ms tail)`);
 
     try {
-      // Turn-based mode: send full utterance + silence tail — model's internal VAD detects silence and responds
-      const SILENCE_TAIL_SAMPLES = GEMINI_INPUT_RATE; // 1 second of silence at 16kHz
-      const silenceTail = Buffer.alloc(SILENCE_TAIL_SAMPLES * 2); // 16-bit PCM = 2 bytes/sample
-      const audioWithSilence = Buffer.concat([downsampled, silenceTail]);
-      await sendChunkToGemini(state, audioWithSilence);
-      log.success(`📤 Sent utterance to Gemini (${(downsampled.length / 1024).toFixed(1)} KB, ${durationMs}ms + 1s silence tail)`);
+      // Downsample any remaining un-streamed audio in the accumulator
+      const rem = streamInfo.pcmAccumulator;
+      streamInfo.pcmAccumulator = Buffer.alloc(0);
+      const remDownsampled = rem.length > 0 ? downsamplePcm(rem, PCM_SAMPLE_RATE, GEMINI_INPUT_RATE) : Buffer.alloc(0);
+
+      // Append concise silence tail to trigger Gemini Live server-side VAD
+      const SILENCE_TAIL_SAMPLES = Math.floor(GEMINI_INPUT_RATE * (INPUT_SILENCE_TAIL_MS / 1000));
+      const silenceTail = Buffer.alloc(SILENCE_TAIL_SAMPLES * 2);
+      const finalChunk = remDownsampled.length > 0
+        ? Buffer.concat([remDownsampled, silenceTail])
+        : silenceTail;
+
+      await sendChunkToGemini(state, finalChunk);
+      log.success(`📤 Sent end-of-turn trigger (${(finalChunk.length / 1024).toFixed(1)} KB, ${durationMs}ms utterance complete)`);
     } catch (err) {
-      log.error(`❌ Failed to send utterance to Gemini: ${err.message}`);
-    } finally {
-      // Free PCM data immediately to help GC — utterance is fully processed
-      pcmChunks.length = 0;
+      log.error(`❌ Failed to send end-of-turn to Gemini: ${err.message}`);
     }
   });
 
@@ -1287,7 +1271,7 @@ function setupRealtimeAudioPipeline(state) {
     }
   });
 
-  log.success(`✅ Audio pipeline ready — batch mode (full utterance → Gemini → translation)`);
+  log.success(`✅ Audio pipeline ready — progressive streaming mode (real-time stream → Gemini → translation)`);
 
   // Proactively subscribe to ALL users currently in the voice channel
   ensureVoiceChannelSubscriptions(state);
