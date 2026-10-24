@@ -220,14 +220,215 @@ function appendSilenceTail(stereoBuffer) {
   return Buffer.concat([stereoBuffer, Buffer.alloc(silenceSamples * 2)]);
 }
 
+function pushAudioToPlayback(state, pcmData) {
+  state.streamingBuffer = Buffer.concat([state.streamingBuffer, pcmData]);
+  while (state.streamingBuffer.length >= MIN_STREAMING_BUFFER_BYTES) {
+    const chunk = state.streamingBuffer.subarray(0, MIN_STREAMING_BUFFER_BYTES);
+    state.streamingBuffer = state.streamingBuffer.subarray(MIN_STREAMING_BUFFER_BYTES);
+    state.translatedChunks.push(chunk);
+    state.translatedChunksSize += chunk.length;
+    while (state.translatedChunks.length > MAX_TRANSLATED_CHUNKS || state.translatedChunksSize > MAX_BUFFER_SIZE) {
+      const oldest = state.translatedChunks.shift();
+      if (oldest) state.translatedChunksSize -= oldest.length;
+    }
+    if (state.audioPlayer.state.status === AudioPlayerStatus.Idle) {
+      playNextChunk(state);
+    }
+  }
+}
+
+function flushStreamingBuffer(state) {
+  if (state.streamingBuffer.length > 0) {
+    state.totalAudioReceived += state.streamingBuffer.length;
+    state.translatedChunks.push(state.streamingBuffer);
+    state.translatedChunksSize += state.streamingBuffer.length;
+    state.streamingBuffer = Buffer.alloc(0);
+    if (state.audioPlayer.state.status === AudioPlayerStatus.Idle) {
+      playNextChunk(state);
+    }
+  }
+}
+
+function normalizeLang(code) {
+  if (!code) return '';
+  return code.toLowerCase().split('-')[0].trim();
+}
+
+function isTextEcho(inputText, outputText) {
+  if (!inputText || !outputText) return false;
+  const inWords = inputText.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, '').trim().split(/\s+/).filter(Boolean);
+  const outWords = outputText.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, '').trim().split(/\s+/).filter(Boolean);
+  if (inWords.length === 0 || outWords.length === 0) return false;
+  const inSet = new Set(inWords);
+  const common = outWords.filter(w => inSet.has(w)).length;
+  const overlapRatio = common / Math.min(inWords.length, outWords.length);
+  return overlapRatio >= 0.5;
+}
+
+/**
+ * Bidirectional Turn Arbiter
+ *
+ * Coordinates dual Gemini Live sessions to prevent simultaneous overlapping speech.
+ * When speech is detected, determines which session is performing genuine cross-language
+ * translation vs echoing, locks that session as the turn winner, and mutes the other.
+ */
+class TurnArbiter {
+  constructor(state, lang1, lang2) {
+    this.state = state;
+    this.log = getLogger(state.guildId);
+    this.lang1 = normalizeLang(lang1);
+    this.lang2 = normalizeLang(lang2);
+    this.activeWinner = null;
+    this.turnTimeout = null;
+
+    this.sessions = {
+      'AI-1': { targetLang: this.lang1, buffer: [], isMuted: false, isElected: false, inputText: '', outputText: '', detectedLang: null },
+      'AI-2': { targetLang: this.lang2, buffer: [], isMuted: false, isElected: false, inputText: '', outputText: '', detectedLang: null },
+    };
+  }
+
+  handleInputTranscription(sessionId, trans) {
+    const s = this.sessions[sessionId];
+    if (!s) return;
+    if (trans.text) s.inputText += (s.inputText ? ' ' : '') + trans.text;
+    if (trans.languageCode) s.detectedLang = normalizeLang(trans.languageCode);
+    this.evaluateSession(sessionId);
+  }
+
+  handleOutputTranscription(sessionId, trans) {
+    const s = this.sessions[sessionId];
+    if (!s) return;
+    if (trans.text) s.outputText += (s.outputText ? ' ' : '') + trans.text;
+    if (trans.languageCode) s.outputLang = normalizeLang(trans.languageCode);
+    this.evaluateSession(sessionId);
+  }
+
+  evaluateSession(sessionId) {
+    const s = this.sessions[sessionId];
+    if (!s || s.isMuted) return;
+
+    // 1. If detected input language matches target language, this session is echoing
+    if (s.detectedLang && s.detectedLang === s.targetLang) {
+      this.log.debug(`🚫 [TurnArbiter] Muting ${sessionId}: input lang (${s.detectedLang}) matches target (${s.targetLang})`);
+      this.muteSession(sessionId);
+      return;
+    }
+
+    // 2. If output text echoes input text in the same language
+    if (s.inputText && s.outputText && isTextEcho(s.inputText, s.outputText)) {
+      this.log.debug(`🚫 [TurnArbiter] Muting ${sessionId}: output echoes input text`);
+      this.muteSession(sessionId);
+      return;
+    }
+
+    // 3. If another session is already elected winner, mute this session
+    if (this.activeWinner && this.activeWinner !== sessionId) {
+      this.muteSession(sessionId);
+      return;
+    }
+
+    // 4. Verification check for election:
+    // Either detectedLang clearly differs from targetLang,
+    // or outputText differs distinctly from inputText
+    const isVerified = (s.detectedLang && s.detectedLang !== s.targetLang) ||
+                       (s.outputText && s.inputText && !isTextEcho(s.inputText, s.outputText));
+
+    if (isVerified && !this.activeWinner) {
+      this.electWinner(sessionId);
+    }
+  }
+
+  electWinner(sessionId) {
+    this.activeWinner = sessionId;
+    const s = this.sessions[sessionId];
+    s.isElected = true;
+    this.log.info(`🎯 [TurnArbiter] ${sessionId} ELECTED for active turn (translating to ${s.targetLang})`);
+
+    // Mute the opposite session
+    for (const [id] of Object.entries(this.sessions)) {
+      if (id !== sessionId) {
+        this.muteSession(id);
+      }
+    }
+
+    // Flush any buffered chunks to playback
+    for (const chunk of s.buffer) {
+      pushAudioToPlayback(this.state, chunk);
+    }
+    s.buffer = [];
+  }
+
+  muteSession(sessionId) {
+    const s = this.sessions[sessionId];
+    if (!s) return;
+    s.isMuted = true;
+    s.buffer = []; // discard buffered audio
+  }
+
+  handleAudio(sessionId, pcmBuffer) {
+    const s = this.sessions[sessionId];
+    if (!s || s.isMuted) return;
+
+    this.resetTurnTimeout(1200);
+
+    if (s.isElected) {
+      pushAudioToPlayback(this.state, pcmBuffer);
+    } else {
+      s.buffer.push(pcmBuffer);
+      this.evaluateSession(sessionId);
+      // Safety: if buffer reaches 3 chunks (~750ms) without decision and no other winner, elect as fallback
+      if (s.buffer.length >= 3 && !this.activeWinner && !s.isMuted) {
+        this.electWinner(sessionId);
+      }
+    }
+  }
+
+  handleTurnComplete(sessionId) {
+    this.resetTurnTimeout(400);
+  }
+
+  resetTurnTimeout(delayMs = 1200) {
+    if (this.turnTimeout) clearTimeout(this.turnTimeout);
+    this.turnTimeout = setTimeout(() => {
+      this.endTurn();
+    }, delayMs);
+  }
+
+  endTurn() {
+    if (!this.activeWinner && !this.sessions['AI-1'].isMuted && !this.sessions['AI-2'].isMuted) return;
+    this.log.debug(`🔄 [TurnArbiter] Turn ended — ready for next speaker`);
+    this.activeWinner = null;
+    if (this.turnTimeout) clearTimeout(this.turnTimeout);
+    this.turnTimeout = null;
+
+    for (const s of Object.values(this.sessions)) {
+      s.buffer = [];
+      s.isMuted = false;
+      s.isElected = false;
+      s.inputText = '';
+      s.outputText = '';
+      s.detectedLang = null;
+    }
+    flushStreamingBuffer(this.state);
+  }
+
+  destroy() {
+    if (this.turnTimeout) clearTimeout(this.turnTimeout);
+    this.turnTimeout = null;
+    for (const s of Object.values(this.sessions)) {
+      s.buffer = [];
+    }
+  }
+}
+
 // ==============================
 // Gemini Live Translate session (direct connection)
 // ==============================
 
 /**
  * Helper to construct and connect a single Live Translate session.
- * For bidirectional translation, echoTargetLanguage is set to false so the session
- * stays silent whenever input speech matches targetLanguageCode.
+ * For bidirectional translation, echoTargetLanguage is set to false and the TurnArbiter
+ * prevents overlapping audio output.
  */
 async function createSessionInstance(state, targetLangCode, sessionLabel, isBidirectional) {
   const log = getLogger(state.guildId);
@@ -256,42 +457,34 @@ async function createSessionInstance(state, targetLangCode, sessionLabel, isBidi
       },
       onmessage: (message) => {
         try {
-          // Translated audio arrives as modelTurn inline PCM @ 24kHz — feed it
-          // straight into the shared playback buffer.
+          if (message?.serverContent?.inputTranscription && state.arbiter) {
+            state.arbiter.handleInputTranscription(sessionLabel, message.serverContent.inputTranscription);
+          }
+          if (message?.serverContent?.outputTranscription && state.arbiter) {
+            state.arbiter.handleOutputTranscription(sessionLabel, message.serverContent.outputTranscription);
+          }
+
+          // Translated audio arrives as modelTurn inline PCM @ 24kHz
           const modelTurn = message?.serverContent?.modelTurn;
           if (modelTurn?.parts) {
             for (const part of modelTurn.parts) {
               if (part.inlineData?.mimeType?.startsWith('audio/') && part.inlineData?.data) {
                 const pcmData = Buffer.from(part.inlineData.data, 'base64');
-                state.streamingBuffer = Buffer.concat([state.streamingBuffer, pcmData]);
-
-                // Play as soon as a playback slice is available (sub-second latency)
-                while (state.streamingBuffer.length >= MIN_STREAMING_BUFFER_BYTES) {
-                  const chunk = state.streamingBuffer.subarray(0, MIN_STREAMING_BUFFER_BYTES);
-                  state.streamingBuffer = state.streamingBuffer.subarray(MIN_STREAMING_BUFFER_BYTES);
-                  state.translatedChunks.push(chunk);
-                  state.translatedChunksSize += chunk.length;
-                  while (state.translatedChunks.length > MAX_TRANSLATED_CHUNKS || state.translatedChunksSize > MAX_BUFFER_SIZE) {
-                    const oldest = state.translatedChunks.shift();
-                    if (oldest) state.translatedChunksSize -= oldest.length;
-                  }
-                  if (state.audioPlayer.state.status === AudioPlayerStatus.Idle) {
-                    playNextChunk(state);
-                  }
+                if (state.arbiter) {
+                  state.arbiter.handleAudio(sessionLabel, pcmData);
+                } else {
+                  pushAudioToPlayback(state, pcmData);
                 }
               }
             }
           }
 
-          // turnComplete only marks end of a translated segment — flush any
-          // sub-threshold remainder so nothing gets stuck in the buffer.
-          if (message?.serverContent?.turnComplete && state.streamingBuffer.length > 0) {
-            state.totalAudioReceived += state.streamingBuffer.length;
-            state.translatedChunks.push(state.streamingBuffer);
-            state.translatedChunksSize += state.streamingBuffer.length;
-            state.streamingBuffer = Buffer.alloc(0);
-            if (state.audioPlayer.state.status === AudioPlayerStatus.Idle) {
-              playNextChunk(state);
+          // turnComplete marks end of a translated segment
+          if (message?.serverContent?.turnComplete) {
+            if (state.arbiter) {
+              state.arbiter.handleTurnComplete(sessionLabel);
+            } else {
+              flushStreamingBuffer(state);
             }
           }
         } catch (err) {
@@ -334,7 +527,11 @@ async function connectTranslateSession(state) {
 
   log.info(`🔌 Opening DIRECT Gemini Live Translate ${isBidirectional ? 'DUAL-AI bidirectional sessions' : 'session'} (${LIVE_TRANSLATE_MODEL_ID})...`);
 
-  // Close existing sessions if reconnecting
+  // Close existing sessions and destroy arbiter if reconnecting
+  if (state.arbiter) {
+    try { state.arbiter.destroy(); } catch (e) { /* ignore */ }
+    state.arbiter = null;
+  }
   if (state.sessions && state.sessions.length > 0) {
     for (const s of state.sessions) {
       try { s?.close(); } catch (e) { /* ignore */ }
@@ -342,25 +539,28 @@ async function connectTranslateSession(state) {
     state.sessions = [];
   }
 
-  // Session 1: Primary session (translates to targetLanguage)
-  const session1 = await createSessionInstance(state, state.targetLanguage, 'AI-1', isBidirectional);
-  state.session = session1;
-  state.session1 = session1;
-
   if (isBidirectional) {
-    // Session 2: Return session (translates to sourceLanguage)
+    state.arbiter = new TurnArbiter(state, state.targetLanguage, state.sourceLanguage);
+    const session1 = await createSessionInstance(state, state.targetLanguage, 'AI-1', true);
     const session2 = await createSessionInstance(state, state.sourceLanguage, 'AI-2', true);
+    state.session = session1;
+    state.session1 = session1;
     state.session2 = session2;
     state.sessions = [session1, session2];
-    log.success(`✅ Live Translate DUAL-AI sessions established ↔ ${state.sourceLanguage} (AI-2) & ${state.targetLanguage} (AI-1) [Instant Auto-Switch]`);
+    log.success(`✅ Live Translate DUAL-AI sessions established ↔ ${state.sourceLanguage} (AI-2) & ${state.targetLanguage} (AI-1) [Instant Auto-Switch with Turn Arbiter]`);
+    state.isReconnecting = false;
+    return session1;
   } else {
+    state.arbiter = null;
+    const session1 = await createSessionInstance(state, state.targetLanguage, 'AI-1', false);
+    state.session = session1;
+    state.session1 = session1;
     state.session2 = null;
     state.sessions = [session1];
     log.success(`✅ Live Translate session established → output: ${state.targetLanguage} (source auto-detected by model)`);
+    state.isReconnecting = false;
+    return session1;
   }
-
-  state.isReconnecting = false;
-  return session1;
 }
 
 async function reconnectTranslateSession(state) {
@@ -641,6 +841,7 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
       session1: null,
       session2: null,
       sessions: [],
+      arbiter: null,
       isRunning: true,
       isReconnecting: false,
       startTime: Date.now(),
@@ -775,6 +976,10 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
     if (state) {
       state.isRunning = false;
       for (const userId of state.activeStreams.keys()) teardownUserStream(state, userId);
+      if (state.arbiter) {
+        try { state.arbiter.destroy(); } catch (e) { /* ignore */ }
+        state.arbiter = null;
+      }
       if (state.sessions && state.sessions.length > 0) {
         for (const s of state.sessions) {
           try { s?.close(); } catch (e) { /* ignore */ }
@@ -860,6 +1065,10 @@ async function stopTranslation(guildId, client) {
       }
     }
     try { state.session?.close(); } catch (e) { /* ignore */ }
+    if (state.arbiter) {
+      try { state.arbiter.destroy(); } catch (e) { /* ignore */ }
+      state.arbiter = null;
+    }
     state.sessions = [];
     state.session = null;
     state.session1 = null;
