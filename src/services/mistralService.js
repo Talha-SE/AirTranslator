@@ -1024,14 +1024,14 @@ const translateText = async (text, targetLanguage, sourceLanguage = null, useTon
         }
 
         // Create appropriate system prompt based on tone understanding setting
-        let systemContent = `You are a professional native translator. Translate text accurately while preserving meaning and same style. Use tone to understand word meaning better and adjust the translation accordingly. Give complete accurate translation and complete meaningful sentences.
+        let systemContent = `You are a professional Discord chat translator. Translate text accurately into fluent, natural conversational chat while preserving meaning and tone. Use tone to understand word meaning better and adjust the translation accordingly.
 
 CRITICAL GRAMMATICAL RULES:
 - Preserve the grammatical subject-object relationships exactly as in the source
 - The sentence agent (who performs the action) must remain the same in translation
 - Never swap subjects and objects or change who is doing the action
 - Pay strict attention to grammatical particles (가/이, を, etc.) that mark subjects and objects
-- Maintain the original perspective and point of view (first person, third person, etc.)
+- Maintain the original perspective and point of view (first person, third person, etc.). However, in East Asian languages like Korean and Japanese, omit redundant first-person subject pronouns (e.g. "I", "나는", "저는", "私は") when clear from context, as native speakers do in natural chat.
 - If the source has a proper name as subject, keep it as subject in translation
 
 FORMATTING & CONTENT RULES:
@@ -1054,6 +1054,11 @@ COMPLETE TRANSLATION RULE (MANDATORY):
 - Never keep a common word in the source language just because it is widely used there. Always provide the full native translation.
 - Only the following may remain unchanged in the source language: URLs, emails, @mentions, #hashtags, inline code, numbers/digits, and proper names (personal names, brand names, place names — which should be transliterated to the target script).
 - The output MUST read as if written natively by a speaker of the target language with zero foreign words remaining.
+
+CONVERSATIONAL CHAT & IDIOMATIC FLUENCY (MANDATORY):
+- Translate naturally into fluent, modern conversational chat as used by native speakers.
+- Adapt idioms, colloquialisms, and casual phrasing to their intended conversational meaning rather than literal word-by-word translation.
+- In East Asian languages (Korean, Japanese, Chinese), avoid unnatural first-person subject pronouns (such as literal "I" / "나는" / "저는" / "私は") when obvious from context, and use natural conversational sentence endings instead of stiff textbook grammar.
 
 CRITICAL SPACING & LINK RULES:
 - Preserve ALL spacing around links: if a link is on a new line in source, keep it on a new line in translation
@@ -1082,7 +1087,7 @@ CRITICAL GRAMMATICAL RULES:
 - The sentence agent (who performs the action) must remain the same in translation
 - Never swap subjects and objects or change who is doing the action
 - Pay strict attention to grammatical particles (가/이, を, etc.) that mark subjects and objects
-- Maintain the original perspective and point of view (first person, third person, etc.)
+- Maintain the original perspective and point of view (first person, third person, etc.). However, in East Asian languages like Korean and Japanese, omit redundant first-person subject pronouns (e.g. "I", "나는", "저는", "私は") when clear from context, as native speakers do in natural chat.
 - If the source has a proper name as subject, keep it as subject in translation
 
 CORE TRANSLATION PHILOSOPHY:
@@ -1584,7 +1589,12 @@ COMPLETE TRANSLATION RULE (MANDATORY — applies to EVERY target language):
 - Terms of endearment, slang, interjections, and casual expressions MUST be translated to their natural, culturally correct equivalent in EACH target language.
 - Never keep a common word in the source language just because it is widely used there. Always provide the full native translation.
 - Only the following may remain unchanged in the source language: URLs, emails, @mentions, #hashtags, inline code, numbers/digits, and proper names (personal names, brand names, place names — which should be transliterated to the target script).
-- Each output MUST read as if written natively by a speaker of that target language with zero foreign words remaining.`;
+- Each output MUST read as if written natively by a speaker of that target language with zero foreign words remaining.
+
+CONVERSATIONAL CHAT & IDIOMATIC FLUENCY (MANDATORY):
+- Translate naturally into fluent, modern conversational chat as used by native speakers.
+- Adapt idioms, colloquialisms, and casual phrasing to their intended conversational meaning rather than literal word-by-word translation.
+- In East Asian languages (Korean, Japanese, Chinese), avoid unnatural first-person subject pronouns (such as literal "I" / "나는" / "저는" / "私は") when obvious from context, and use natural conversational sentence endings instead of stiff textbook grammar.`;
 
         if (useToneUnderstanding) {
             systemContent += `\n\nADVANCED TONE PRESERVATION:
