@@ -1196,6 +1196,25 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
       { upsert: true }
     );
 
+    // ---- Post active notification with Attenuation tip into voice channel text chat ----
+    const voiceChan = client.guilds.cache.get(guildId)?.channels.cache.get(voiceChannelId);
+    if (voiceChan && voiceChan.isTextBased()) {
+      const tipEmbed = new EmbedBuilder()
+        .setColor(0x22C55E)
+        .setTitle('🎙️ Live Translation Active (Gemini 3.5 Live)')
+        .setDescription(
+          `**Translating live audio:** ${sourceLanguage || 'Auto-detect'} ➔ **${targetLanguage}**\n\n` +
+          `💡 **Speaker Tip (Lower bot volume while talking):**\n` +
+          `If you don't want to hear the bot while you speak, enable Discord **Attenuation**:\n` +
+          `1. Open **User Settings** ⚙️ (bottom-left) → **Voice & Video**\n` +
+          `2. Scroll to **Attenuation** and set the slider to **90%**\n` +
+          `3. Check the box **\`When I speak\`**\n\n` +
+          `*(This automatically drops the bot to 10% volume for you only, without affecting other listeners!)*`
+        )
+        .setTimestamp();
+      try { await voiceChan.send({ embeds: [tipEmbed] }); } catch (e) { /* ignore */ }
+    }
+
     log.success('✅ Live Translate (direct) started successfully');
     return { success: true, message: 'Live translation started (gemini-3.5-live-translate-preview — direct stream)' };
   } catch (error) {
