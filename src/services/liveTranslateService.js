@@ -65,15 +65,15 @@ const GEMINI_OUTPUT_RATE = 24000;  // 24kHz PCM out (per Google docs)
 const PCM_SAMPLE_RATE = 48000;     // Discord audio
 const DISCORD_FRAME_SIZE = 960;    // 20ms at 48kHz
 
-/** Send audio in chunks of 1000ms */
-const SEND_CHUNK_MS = 1000;
-const SEND_CHUNK_BYTES_16K = GEMINI_INPUT_RATE * 2 * (SEND_CHUNK_MS / 1000);   // 32000 B
-/** Accumulate 1000ms of 48kHz PCM before downsampling (better resampler quality) */
-const ACCUMULATE_BYTES_48K = PCM_SAMPLE_RATE * 2 * (SEND_CHUNK_MS / 1000);     // 96000 B
+/** Send audio in chunks of 500ms */
+const SEND_CHUNK_MS = 500;
+const SEND_CHUNK_BYTES_16K = GEMINI_INPUT_RATE * 2 * (SEND_CHUNK_MS / 1000);   // 16000 B
+/** Accumulate 500ms of 48kHz PCM before downsampling (better resampler quality) */
+const ACCUMULATE_BYTES_48K = PCM_SAMPLE_RATE * 2 * (SEND_CHUNK_MS / 1000);     // 48000 B
 
 /** Gentle input gain so quiet Discord mics are clearly recognized by Gemini */
 const INPUT_AUDIO_GAIN = 1.6;
-/** Pre-allocated 1000ms 16kHz silence frame */
+/** Pre-allocated 500ms 16kHz silence frame */
 const SILENCE_CHUNK_16K = Buffer.alloc(SEND_CHUNK_BYTES_16K);
 /** Duration to stream silence frames after user stops talking so Gemini's VAD completes the utterance */
 const SILENCE_TAIL_STREAM_MS = 3000;
@@ -846,10 +846,10 @@ function sendAudioToSession(state, pcm16Buffer) {
 
 /**
  * Input pacer that:
- *   1. Flushes any leftover partial speech in a user's accumulator when they stop talking.
- *   2. Streams 3.0s of 1000ms silence frames after speech ends so Gemini's server-side VAD
+ *   1. Flushes any leftover partial speech (< 500ms) in a user's accumulator when they stop talking.
+ *   2. Streams 3.0s of 500ms silence frames after speech ends so Gemini's server-side VAD
  *      immediately detects end-of-utterance and outputs the translation without stalling.
- *   3. Sends a periodic 1000ms silence heartbeat every 4s during idle periods so the Gemini
+ *   3. Sends a periodic 500ms silence heartbeat every 4s during idle periods so the Gemini
  *      WebSocket stream clock never goes cold.
  */
 function startInputPacer(state) {
@@ -861,10 +861,12 @@ function startInputPacer(state) {
 
     // 1. Flush any partial audio remaining in user accumulators when they stop speaking (> 100ms gap)
     for (const info of state.activeStreams.values()) {
-      if (info.accumulator && info.accumulator.length >= 6 && now - (info.lastDataTime || 0) >= 100) {
+      if (info.accumulator && info.accumulator.length > 0 && now - (info.lastDataTime || 0) >= 100) {
         const rem = info.accumulator;
         info.accumulator = Buffer.alloc(0);
-        const pcm16 = downsample48kTo16kMono(rem);
+        const padBytes = Math.max(0, ACCUMULATE_BYTES_48K - rem.length);
+        const block = padBytes > 0 ? Buffer.concat([rem, Buffer.alloc(padBytes)]) : rem.subarray(0, ACCUMULATE_BYTES_48K);
+        const pcm16 = downsample48kTo16kMono(block);
         if (pcm16.length > 0) sendAudioToSession(state, pcm16);
       }
     }
@@ -874,7 +876,7 @@ function startInputPacer(state) {
     if (sinceLastSpeech >= 100) {
       const sinceLastSilenceSend = now - (state.lastSilenceSendTime || 0);
       if (sinceLastSpeech <= SILENCE_TAIL_STREAM_MS) {
-        // Stream continuous 1000ms silence chunks at 1000ms intervals
+        // Stream continuous 500ms silence chunks at 500ms intervals
         if (sinceLastSilenceSend >= SEND_CHUNK_MS) {
           state.lastSilenceSendTime = now;
           sendAudioToSession(state, SILENCE_CHUNK_16K);
