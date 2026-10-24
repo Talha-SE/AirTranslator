@@ -314,9 +314,30 @@ function getResampler(fromRate, toRate) {
 }
 
 /**
- * Downsample PCM audio from input rate to target rate using libsamplerate.
- * Uses Windowed Sinc interpolation (SRC_SINC_MEDIUM_QUALITY) for professional-grade quality.
- * Proper anti-aliasing filter prevents frequency folding.
+ * Check if a 16-bit PCM chunk is effectively silence / near-zero padding.
+ *
+ * @param {Buffer} pcmBuffer - 16-bit signed LE PCM buffer
+ * @param {number} peakThreshold - Max sample amplitude considered silent (default: 220 / 32768)
+ * @param {number} activeRatioThreshold - Max active sample count before considering non-silent
+ * @returns {boolean}
+ */
+function isSilentPcmChunk(pcmBuffer, peakThreshold = 220, activeRatioThreshold = 12) {
+  if (!pcmBuffer || pcmBuffer.length < 2) return true;
+  let activeSamples = 0;
+  for (let i = 0; i < pcmBuffer.length - 1; i += 2) {
+    const sample = Math.abs(pcmBuffer.readInt16LE(i));
+    if (sample > peakThreshold) {
+      activeSamples++;
+      if (activeSamples >= activeRatioThreshold) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Downsample PCM audio from input rate to target rate.
+ * Uses a fast 3-tap anti-aliased filter with slight voice-clarity gain (1.4x) for 48kHz -> 16kHz,
+ * avoiding per-chunk SyncResampler filter resets.
  * 
  * @param {Buffer} inputBuffer - 16-bit PCM input (mono)
  * @param {number} inputRate - Input sample rate (e.g., 48000)
@@ -325,7 +346,27 @@ function getResampler(fromRate, toRate) {
  */
 function downsamplePcm(inputBuffer, inputRate, outputRate) {
   if (inputRate === outputRate) return inputBuffer;
-  if (inputBuffer.length === 0) return inputBuffer;
+  if (!inputBuffer || inputBuffer.length < 2) return Buffer.alloc(0);
+
+  if (inputRate === 48000 && outputRate === 16000 && inputBuffer.length >= 6) {
+    const totalInSamples = Math.floor(inputBuffer.length / 2);
+    const totalOutSamples = Math.floor(totalInSamples / 3);
+    if (totalOutSamples === 0) return Buffer.alloc(0);
+
+    const output = Buffer.allocUnsafe(totalOutSamples * 2);
+    const GAIN = 1.4;
+
+    for (let i = 0; i < totalOutSamples; i++) {
+      const idx = i * 3;
+      const s0 = inputBuffer.readInt16LE(idx * 2);
+      const s1 = inputBuffer.readInt16LE((idx + 1) * 2);
+      const s2 = inputBuffer.readInt16LE((idx + 2) * 2);
+      const avg = Math.round(((s0 + s1 * 2 + s2) >> 2) * GAIN);
+      const clamped = avg > 32767 ? 32767 : avg < -32768 ? -32768 : avg;
+      output.writeInt16LE(clamped, i * 2);
+    }
+    return output;
+  }
   
   try {
     const resampler = getResampler(inputRate, outputRate);
@@ -344,6 +385,47 @@ function downsamplePcm(inputBuffer, inputRate, outputRate) {
     }
     return output;
   }
+}
+
+/**
+ * Upsample 24kHz 16-bit Mono PCM directly to 48kHz 16-bit Stereo PCM
+ * using stateful 1:2 linear interpolation across chunk boundaries.
+ * Eliminates clicks/pops between streaming audio chunks.
+ *
+ * @param {Buffer} input24kMono - 24kHz 16-bit signed LE mono PCM
+ * @param {Object} state - Guild state holding lastUpsampleSample for continuity
+ * @returns {Buffer} - 48kHz 16-bit signed LE stereo PCM
+ */
+function upsample24kTo48kStereo(input24kMono, state) {
+  if (!input24kMono || input24kMono.length < 2) return Buffer.alloc(0);
+  const inSamples = Math.floor(input24kMono.length / 2);
+  // 2x sample rate (48k) * 2 channels (stereo) * 2 bytes per sample = 8 bytes per input sample
+  const output = Buffer.allocUnsafe(inSamples * 8);
+
+  let prevSample = (state && typeof state.lastUpsampleSample === 'number')
+    ? state.lastUpsampleSample
+    : input24kMono.readInt16LE(0);
+
+  for (let i = 0; i < inSamples; i++) {
+    const currSample = input24kMono.readInt16LE(i * 2);
+    const interpSample = (prevSample + currSample) >> 1;
+
+    const outOffset = i * 8;
+    // Output frame 1 (interpolated midpoint, L + R)
+    output.writeInt16LE(interpSample, outOffset);
+    output.writeInt16LE(interpSample, outOffset + 2);
+    // Output frame 2 (exact sample, L + R)
+    output.writeInt16LE(currSample, outOffset + 4);
+    output.writeInt16LE(currSample, outOffset + 6);
+
+    prevSample = currSample;
+  }
+
+  if (state) {
+    state.lastUpsampleSample = prevSample;
+  }
+
+  return output;
 }
 
 /**
@@ -605,6 +687,12 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
       subscriptionSweepInterval: null,
       /** Timeout ID for playback drain timer */
       playbackDrainTimer: null,
+      /** Continuous PassThrough playback stream for gap-free real-time output */
+      playbackStream: null,
+      playbackMonitorInterval: null,
+      lastPlaybackPushTime: 0,
+      isPlaybackTurnComplete: true,
+      lastUpsampleSample: null,
       /** Map of userId → recovery timer timeout ID */
       recoveryTimers: new Map(),
       /** Map of userId → recovery attempt count */
@@ -682,9 +770,8 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
     const silenceFrame = Buffer.alloc(960 * 2 * 2); // 20ms stereo silence at 48kHz 16-bit PCM
     state.keepAliveInterval = setInterval(() => {
       if (!state.isRunning || !state.connection) return;
-      // Only send keep-alive if audio player is idle AND no translation chunks are queued
-      // (prevents silence from taking over the player between translation chunks)
-      if (state.audioPlayer.state.status === AudioPlayerStatus.Idle && state.translatedChunks.length === 0) {
+      // Only send keep-alive if audio player is idle AND no translation chunks or active playback stream
+      if (state.audioPlayer.state.status === AudioPlayerStatus.Idle && state.translatedChunks.length === 0 && !state.playbackStream) {
         try {
           const resource = createAudioResource(Readable.from([silenceFrame]), { inputType: StreamType.Raw });
           state.audioPlayer.play(resource);
@@ -1493,34 +1580,17 @@ async function connectGeminiSession(state) {
             log.debug(`📨 Gemini message (#${state.geminiMessageCount}): type=${msgType} keys=${Object.keys(message || {}).join(',')}`);
           }
 
-          // Streaming mode: process each audio part immediately instead of batching at turnComplete
+          // Streaming mode: process each audio part immediately via continuous PassThrough playback stream
           const modelTurn = message?.serverContent?.modelTurn;
           if (modelTurn?.parts) {
             for (const part of modelTurn.parts) {
               if (part.inlineData?.mimeType?.startsWith('audio/') && part.inlineData?.data) {
-                // Decode base64 → raw PCM and accumulate in streaming buffer
                 const pcmData = Buffer.from(part.inlineData.data, 'base64');
-                state.streamingBuffer = Buffer.concat([state.streamingBuffer, pcmData]);
-
-                // Stream as soon as we have enough for a playback chunk
-                while (state.streamingBuffer.length >= MIN_STREAMING_BUFFER_BYTES) {
-                  const chunk = state.streamingBuffer.subarray(0, MIN_STREAMING_BUFFER_BYTES);
-                  state.streamingBuffer = state.streamingBuffer.subarray(MIN_STREAMING_BUFFER_BYTES);
-
-                  state.translatedChunks.push(chunk);
-                  state.translatedChunksSize += chunk.length;
-
-                  // Cap chunks to prevent unbounded growth
-                  while (state.translatedChunks.length > state.maxTranslatedChunks || state.translatedChunksSize > MAX_BUFFER_SIZE) {
-                    const oldest = state.translatedChunks.shift();
-                    if (oldest) state.translatedChunksSize -= oldest.length;
-                  }
-
-                  // Start playing immediately if idle
-                  if (state.audioPlayer.state.status === AudioPlayerStatus.Idle) {
-                    log.debug(`▶️ Streaming: playing chunk immediately`);
-                    playNextChunk(state);
-                  }
+                if (isSilentPcmChunk(pcmData)) {
+                  log.debug(`🔇 Skipping silent audio chunk (${pcmData.length}B)`);
+                } else {
+                  state.totalAudioReceived += pcmData.length;
+                  pushAudioToPlayback(state, pcmData);
                 }
 
                 // Reset timeout — if turnComplete doesn't arrive in 180s, log warning
@@ -1538,7 +1608,7 @@ async function connectGeminiSession(state) {
             }
           }
 
-          // When turn is complete, flush any remaining streaming buffer
+          // When turn is complete, mark playback turn complete for clean stream drain
           if (message?.serverContent?.turnComplete) {
             // Clear the timeout — turnComplete arrived
             if (state.flashModelPartsTimer) {
@@ -1546,30 +1616,17 @@ async function connectGeminiSession(state) {
               state.flashModelPartsTimer = null;
             }
 
-            // Flush any remaining audio in the streaming buffer (below MIN_STREAMING_BUFFER_BYTES)
+            // Flush any remaining legacy streaming buffer if present
             if (state.streamingBuffer.length > 0) {
-              state.totalAudioReceived += state.streamingBuffer.length;
-              const translatedDurationMs = Math.round((state.streamingBuffer.length / 2) / GEMINI_OUTPUT_RATE * 1000);
-              log.success(`🔊 Turn complete — flushing ${(state.streamingBuffer.length / 1024).toFixed(1)} KB remaining audio (${translatedDurationMs}ms)`);
-
-              state.translatedChunks.push(state.streamingBuffer);
-              state.translatedChunksSize += state.streamingBuffer.length;
+              if (!isSilentPcmChunk(state.streamingBuffer)) {
+                state.totalAudioReceived += state.streamingBuffer.length;
+                pushAudioToPlayback(state, state.streamingBuffer);
+              }
               state.streamingBuffer = Buffer.alloc(0);
-
-              // Cap chunks to prevent unbounded growth
-              while (state.translatedChunks.length > state.maxTranslatedChunks || state.translatedChunksSize > MAX_BUFFER_SIZE) {
-                const oldest = state.translatedChunks.shift();
-                if (oldest) state.translatedChunksSize -= oldest.length;
-              }
-
-              // Start playing if idle
-              if (state.audioPlayer.state.status === AudioPlayerStatus.Idle) {
-                log.info(`▶️ Playing flushed turn-end audio...`);
-                playNextChunk(state);
-              }
-            } else {
-              log.success(`🔊 Turn complete — audio was streamed in real-time`);
             }
+
+            state.isPlaybackTurnComplete = true;
+            log.success(`🔊 Turn complete — audio streamed seamlessly in real-time`);
           }
         } catch (err) {
           log.error(`❌ Error processing Gemini Live response: ${err.message}`);
@@ -1772,56 +1829,139 @@ function playTranslatedAudio(state) {
 }
 
 /**
- * Play the next bounded chunk from translated audio buffer.
- * Chunks are capped at PLAYBACK_CHUNK_SECONDS to prevent large one-shot resources.
+ * Start a continuous PassThrough playback stream if one is not already active.
+ * Keeps a single AudioResource open across an entire translation turn, feeding
+ * 48kHz stereo PCM frames seamlessly and injecting 20ms comfort silence frames
+ * during brief network jitter between Gemini chunks so Discord's AudioPlayer
+ * never stops or stutters mid-sentence.
  */
-function playNextChunk(state) {
-  if (state.translatedChunks.length === 0) return;
-  if (state.audioPlayer.state.status !== AudioPlayerStatus.Idle) return;
+function startContinuousPlaybackStream(state) {
+  if (state.playbackStream && !state.playbackStream.destroyed && !state.playbackStream.writableEnded) {
+    return state.playbackStream;
+  }
 
+  const log = getLogger(state.guildId);
+  if (state.playbackMonitorInterval) {
+    clearInterval(state.playbackMonitorInterval);
+    state.playbackMonitorInterval = null;
+  }
+
+  const stream = new PassThrough({ highWaterMark: 1024 * 512 });
+  state.playbackStream = stream;
+  state.lastPlaybackPushTime = Date.now();
+  state.isPlaybackTurnComplete = false;
+  state.lastUpsampleSample = null;
+
+  // Pre-roll 40ms of stereo silence so Opus encoder starts cleanly without initial pop
+  const preRollSilence = Buffer.alloc(960 * 2 * 2 * 2); // 40ms at 48kHz stereo 16-bit
+  stream.write(preRollSilence);
+
+  const resource = createAudioResource(stream, {
+    inputType: StreamType.Raw,
+  });
+
+  state.audioPlayer.play(resource);
+  log.debug(`▶️ Started continuous PassThrough playback stream`);
+
+  const comfortSilence20ms = Buffer.alloc(960 * 2 * 2); // 20ms stereo 48kHz 16-bit
+  state.playbackMonitorInterval = setInterval(() => {
+    if (!state.isRunning || state.playbackStream !== stream || stream.destroyed || stream.writableEnded) {
+      clearInterval(state.playbackMonitorInterval);
+      if (state.playbackMonitorInterval) state.playbackMonitorInterval = null;
+      return;
+    }
+
+    const buffered = stream.readableLength;
+    const elapsedSinceLastPush = Date.now() - state.lastPlaybackPushTime;
+
+    // If buffer is running low (< 60ms = 11,520B) while waiting for the next Gemini chunk:
+    if (buffered < 11520) {
+      if (state.isPlaybackTurnComplete && elapsedSinceLastPush > 220) {
+        // Turn is complete and all audio has drained — append tail and close stream cleanly
+        clearInterval(state.playbackMonitorInterval);
+        state.playbackMonitorInterval = null;
+        try {
+          const tail = Buffer.alloc(Math.floor(PCM_SAMPLE_RATE * 2 * (SILENCE_TAIL_MS / 1000)) * 2);
+          stream.write(tail);
+          stream.end();
+        } catch (_) {}
+        state.playbackStream = null;
+        state.lastUpsampleSample = null;
+        return;
+      }
+
+      if (elapsedSinceLastPush > 4500) {
+        // Safety timeout if turnComplete never arrived
+        clearInterval(state.playbackMonitorInterval);
+        state.playbackMonitorInterval = null;
+        try { stream.end(); } catch (_) {}
+        state.playbackStream = null;
+        state.lastUpsampleSample = null;
+        return;
+      }
+
+      // Inject a 20ms comfort silence frame so AudioPlayer never underruns to Idle mid-sentence
+      try {
+        stream.write(comfortSilence20ms);
+      } catch (_) {}
+    }
+  }, 40);
+
+  return stream;
+}
+
+/**
+ * Stop and clean up the continuous playback stream immediately.
+ */
+function stopContinuousPlaybackStream(state) {
+  if (state.playbackMonitorInterval) {
+    clearInterval(state.playbackMonitorInterval);
+    state.playbackMonitorInterval = null;
+  }
+  if (state.playbackStream) {
+    try { state.playbackStream.destroy(); } catch (_) {}
+    state.playbackStream = null;
+  }
+  state.lastUpsampleSample = null;
+}
+
+/**
+ * Push a 24kHz mono PCM chunk from Gemini directly into the continuous 48kHz stereo
+ * playback stream.
+ */
+function pushAudioToPlayback(state, pcm24kMono) {
+  if (!state.isRunning || !pcm24kMono || pcm24kMono.length === 0) return;
   const log = getLogger(state.guildId);
 
   try {
-    // Concat only the minimum needed for this chunk (at most 1 second of audio)
-    const maxChunkBytes = GEMINI_OUTPUT_RATE * 2 * PLAYBACK_CHUNK_SECONDS;
-    let chunkBytes = 0;
-    let takeCount = 0;
-    for (let i = 0; i < state.translatedChunks.length; i++) {
-      chunkBytes += state.translatedChunks[i].length;
-      takeCount = i + 1;
-      if (chunkBytes >= maxChunkBytes) break;
+    const stereo48k = upsample24kTo48kStereo(pcm24kMono, state);
+    if (stereo48k.length === 0) return;
+
+    state.lastPlaybackPushTime = Date.now();
+    state.isPlaybackTurnComplete = false;
+
+    const stream = startContinuousPlaybackStream(state);
+    if (stream && !stream.destroyed && !stream.writableEnded) {
+      stream.write(stereo48k);
     }
+  } catch (err) {
+    log.error(`❌ Error pushing audio to playback stream: ${err.message}`);
+  }
+}
 
-    const spliced = state.translatedChunks.splice(0, takeCount);
-    // Update byte tracking — subtract removed chunks
-    for (const chunk of spliced) {
-      state.translatedChunksSize -= chunk.length;
+/**
+ * Legacy helper — drains any chunks in state.translatedChunks into the continuous stream.
+ */
+function playNextChunk(state) {
+  if (!state.translatedChunks || state.translatedChunks.length === 0) return;
+  while (state.translatedChunks.length > 0) {
+    const chunk = state.translatedChunks.shift();
+    if (chunk) {
+      state.translatedChunksSize = Math.max(0, (state.translatedChunksSize || 0) - chunk.length);
+      if (!isSilentPcmChunk(chunk)) {
+        pushAudioToPlayback(state, chunk);
+      }
     }
-    const pcmData = Buffer.concat(spliced);
-
-    const upsampledPcm = upsamplePcm(pcmData, GEMINI_OUTPUT_RATE, PCM_SAMPLE_RATE);
-
-    const stereoBuffer = Buffer.alloc(upsampledPcm.length * 2);
-    for (let i = 0; i < upsampledPcm.length; i += 2) {
-      const sample = upsampledPcm.readInt16LE(i);
-      stereoBuffer.writeInt16LE(sample, i * 2);
-      stereoBuffer.writeInt16LE(sample, i * 2 + 2);
-    }
-
-    // Append silence tail to last chunk to prevent Opus interpolation artifacts
-    const finalBuffer = state.translatedChunks.length === 0
-      ? appendSilenceTail(stereoBuffer)
-      : stereoBuffer;
-
-    const resource = createAudioResource(Readable.from([finalBuffer]), {
-      inputType: StreamType.Raw,
-    });
-
-    state.audioPlayer.play(resource);
-    const remaining = state.translatedChunksSize || 0;
-    log.debug(`▶️ Playing ${(chunkBytes / 1024).toFixed(1)} KB chunk (${(remaining / 1024).toFixed(1)} KB remaining)`);
-  } catch (error) {
-    log.error(`❌ Error playing audio chunk: ${error.message}`);
   }
 }
 
@@ -1965,11 +2105,12 @@ async function stopTranslation(guildId, client) {
       state.subscriptionSweepInterval = null;
     }
 
-    // Clear playback drain timer
+    // Clear playback drain timer & continuous playback stream
     if (state.playbackDrainTimer) {
       clearTimeout(state.playbackDrainTimer);
       state.playbackDrainTimer = null;
     }
+    stopContinuousPlaybackStream(state);
 
     // Clear flashModelAudioParts timeout
     if (state.flashModelPartsTimer) {
