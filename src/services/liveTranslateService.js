@@ -846,7 +846,7 @@ function sendAudioToSession(state, pcm16Buffer) {
 
 /**
  * Input pacer that:
- *   1. Flushes any leftover partial speech (< 1000ms) in a user's accumulator when they stop talking.
+ *   1. Flushes any leftover partial speech in a user's accumulator when they stop talking.
  *   2. Streams 3.0s of 1000ms silence frames after speech ends so Gemini's server-side VAD
  *      immediately detects end-of-utterance and outputs the translation without stalling.
  *   3. Sends a periodic 1000ms silence heartbeat every 4s during idle periods so the Gemini
@@ -861,12 +861,10 @@ function startInputPacer(state) {
 
     // 1. Flush any partial audio remaining in user accumulators when they stop speaking (> 100ms gap)
     for (const info of state.activeStreams.values()) {
-      if (info.accumulator && info.accumulator.length > 0 && now - (info.lastDataTime || 0) >= 100) {
+      if (info.accumulator && info.accumulator.length >= 6 && now - (info.lastDataTime || 0) >= 100) {
         const rem = info.accumulator;
         info.accumulator = Buffer.alloc(0);
-        const padBytes = Math.max(0, ACCUMULATE_BYTES_48K - rem.length);
-        const block = padBytes > 0 ? Buffer.concat([rem, Buffer.alloc(padBytes)]) : rem.subarray(0, ACCUMULATE_BYTES_48K);
-        const pcm16 = downsample48kTo16kMono(block);
+        const pcm16 = downsample48kTo16kMono(rem);
         if (pcm16.length > 0) sendAudioToSession(state, pcm16);
       }
     }
