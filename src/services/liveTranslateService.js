@@ -273,7 +273,6 @@ function startContinuousPlaybackStream(state) {
       } catch (e) { /* ignore */ }
       state.playbackStream = null;
       state.lastUpsampleSample = 0;
-      state.currentlyPlayingWinner = null;
       if (state.playbackMonitorInterval) {
         clearInterval(state.playbackMonitorInterval);
         state.playbackMonitorInterval = null;
@@ -298,21 +297,13 @@ function stopContinuousPlaybackStream(state) {
     state.playbackStream = null;
   }
   state.lastUpsampleSample = 0;
-  state.currentlyPlayingWinner = null;
 }
 
 /**
  * Write upsampled 48kHz stereo PCM directly to the active PassThrough stream.
- * Enforces mutual exclusion: if a specific session is the active winner, audio
- * from any other session is dropped.
  */
-function writeToPlaybackStream(state, stereo48k, sessionId = null) {
+function writeToPlaybackStream(state, stereo48k) {
   if (!state.isRunning || !stereo48k || stereo48k.length === 0) return;
-
-  // Mutual exclusion: drop audio from non-elected sessions
-  if (state.arbiter && sessionId && state.arbiter.activeWinner && state.arbiter.activeWinner !== sessionId) {
-    return;
-  }
 
   if (
     !state.playbackStream ||
@@ -321,10 +312,6 @@ function writeToPlaybackStream(state, stereo48k, sessionId = null) {
     state.audioPlayer.state.status === AudioPlayerStatus.Idle
   ) {
     startContinuousPlaybackStream(state);
-  }
-
-  if (sessionId) {
-    state.currentlyPlayingWinner = sessionId;
   }
 
   try {
@@ -351,11 +338,8 @@ function flushGatedPlayback(state) {
 
   getLogger(state.guildId).debug(`▶️ [Live Translate] Turn-Gated Playback released (${queue.length} chunks) — speaker paused`);
 
-  for (const item of queue) {
-    // Handle both raw buffer or { chunk, sessionId } object
-    const chunk = Buffer.isBuffer(item) ? item : item.chunk;
-    const sessId = item.sessionId || state.arbiter?.activeWinner || null;
-    writeToPlaybackStream(state, chunk, sessId);
+  for (const chunk of queue) {
+    writeToPlaybackStream(state, chunk);
   }
 }
 
@@ -383,15 +367,9 @@ function scheduleGatedPlaybackFlush(state) {
  * Push translated 24kHz audio from Gemini into the playback engine.
  * Uses Turn-Gated Playback: holds audio in memory while the user is actively
  * speaking so the bot NEVER talks over the speaker. Plays immediately when the user pauses.
- * Strictly guarantees that only the elected winner's audio ever enters the queue or stream.
  */
-function pushAudioToPlayback(state, pcm24k, sessionId = null) {
+function pushAudioToPlayback(state, pcm24k) {
   if (!state.isRunning || !pcm24k || pcm24k.length === 0) return;
-
-  // Mutual exclusion: drop audio from non-elected sessions
-  if (state.arbiter && sessionId && state.arbiter.activeWinner && state.arbiter.activeWinner !== sessionId) {
-    return;
-  }
 
   const stereo48k = upsample24kTo48kStereo(state, pcm24k);
   if (stereo48k.length === 0) return;
@@ -404,7 +382,7 @@ function pushAudioToPlayback(state, pcm24k, sessionId = null) {
   if (isSpeaking) {
     // Speaker is actively talking — gate audio in memory so the speaker is never interrupted
     if (!state.gatedPlaybackQueue) state.gatedPlaybackQueue = [];
-    state.gatedPlaybackQueue.push({ chunk: stereo48k, sessionId });
+    state.gatedPlaybackQueue.push(stereo48k);
     scheduleGatedPlaybackFlush(state);
     return;
   }
@@ -413,7 +391,7 @@ function pushAudioToPlayback(state, pcm24k, sessionId = null) {
   flushGatedPlayback(state);
 
   // Send current chunk directly to stream
-  writeToPlaybackStream(state, stereo48k, sessionId);
+  writeToPlaybackStream(state, stereo48k);
 }
 
 function flushStreamingBuffer(state) {
@@ -444,169 +422,28 @@ function isSilentPcmChunk(pcmBuffer, threshold = 220, minActiveSamples = 12) {
   return true;
 }
 
-// Script character counters for language identification
-function countHangul(text) {
-  const m = text.match(/[\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]/gu);
-  return m ? m.length : 0;
-}
-
-function countKana(text) {
-  const m = text.match(/[\u3040-\u309F\u30A0-\u30FF]/gu);
-  return m ? m.length : 0;
-}
-
-function countHan(text) {
-  const m = text.match(/[\u4E00-\u9FFF]/gu);
-  return m ? m.length : 0;
-}
-
-function countArabic(text) {
-  const m = text.match(/[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]/gu);
-  return m ? m.length : 0;
-}
-
-function countDevanagari(text) {
-  const m = text.match(/[\u0900-\u097F]/gu);
-  return m ? m.length : 0;
-}
-
-function countCyrillic(text) {
-  const m = text.match(/[\u0400-\u04FF]/gu);
-  return m ? m.length : 0;
-}
-
-function countGreek(text) {
-  const m = text.match(/[\u0370-\u03FF]/gu);
-  return m ? m.length : 0;
-}
-
-function countHebrew(text) {
-  const m = text.match(/[\u0590-\u05FF]/gu);
-  return m ? m.length : 0;
-}
-
-function countThai(text) {
-  const m = text.match(/[\u0E00-\u0E7F]/gu);
-  return m ? m.length : 0;
-}
-
-function countBengali(text) {
-  const m = text.match(/[\u0980-\u09FF]/gu);
-  return m ? m.length : 0;
-}
-
-function countLatin(text) {
-  const m = text.match(/[a-zA-Z]/g);
-  return m ? m.length : 0;
-}
-
-const SCRIPT_COUNTERS = {
-  ko: countHangul,
-  ja: countKana,
-  zh: countHan,
-  'zh-tw': countHan,
-  ar: countArabic,
-  ur: countArabic,
-  fa: countArabic,
-  hi: countDevanagari,
-  mr: countDevanagari,
-  ne: countDevanagari,
-  ru: countCyrillic,
-  uk: countCyrillic,
-  bg: countCyrillic,
-  sr: countCyrillic,
-  el: countGreek,
-  he: countHebrew,
-  iw: countHebrew,
-  th: countThai,
-  bn: countBengali,
-};
-
-const LATIN_PROFILES = {
-  en: new Set(['the','be','to','of','and','a','in','that','have','i','it','for','not','on','with','he','as','you','do','at','this','but','his','by','from','they','we','say','her','she','or','an','will','my','one','all','would','there','their','what','so','up','out','if','about','who','get','which','go','me','hello','hey','hi','yes','yeah','no','okay','ok','how','are','is','am','was','were','can','could','should','thanks','thank','please','good']),
-  es: new Set(['de','la','que','el','en','y','a','los','se','del','las','un','por','con','no','una','su','para','es','al','lo','como','más','pero','sus','le','ya','o','este','sí','porque','esta','son','entre','está','cuando','muy','sin','sobre','también','me','te','hola','qué','cómo','gracias','buenos','días','estoy','estás','bien','amigo']),
-  fr: new Set(['de','la','le','et','les','des','en','un','du','une','que','est','pour','qui','dans','a','par','plus','pas','au','sur','ne','ce','avec','se','sont','mais','ou','ont','ses','comme','nous','sa','vous','il','elle','bonjour','salut','oui','non','merci','bien','suis','très']),
-  de: new Set(['der','die','und','in','den','von','zu','das','mit','sich','des','auf','für','ist','im','dem','nicht','ein','eine','als','auch','es','an','werden','aus','er','hat','dass','sie','nach','wird','bei','einer','um','am','sind','noch','wie','einem','über','einen','ja','nein','hallo','danke','bitte','ich','du','wir','gut']),
-  it: new Set(['di','e','il','che','la','a','per','in','un','i','del','da','non','le','con','si','una','dei','sono','ad','ma','come','ha','nel','più','al','ed','della','anche','gli','se','lo','dalle','questo','queste','ciao','grazie','bene','come','stai','sono','molto']),
-  pt: new Set(['de','a','o','que','e','do','da','em','um','para','é','com','não','uma','os','no','se','na','por','mais','as','dos','como','mas','foi','ao','ele','das','tem','à','seu','sua','ou','ser','quando','muito','já','está','eu','você','olá','obrigado','bom','dia','tudo','bem']),
-  nl: new Set(['de','het','en','van','ik','te','dat','die','in','een','hij','het','niet','zijn','is','was','op','aan','met','als','voor','had','er','maar','om','hem','wie','wat','mijn','dit','je','wij','ze','hallo','bedankt','ja','nee']),
-  tr: new Set(['ve','bir','bu','da','de','için','ile','ne','çok','o','kadar','gibi','var','daha','ben','sen','biz','siz','onlar','merhaba','teşekkürler','evet','hayır','iyi','tamam']),
-  pl: new Set(['i','w','nie','na','do','się','że','to','z','o','jest','jak','ale','za','od','po','tak','dla','jego','go','jej','mnie','cię','cześć','dziękuję','tak','nie','dobrze']),
-  id: new Set(['dan','di','yang','untuk','dari','ini','itu','dengan','tidak','ada','ke','saya','anda','mereka','kita','kamu','bisa','halo','terima','kasih','ya','tidak','baik']),
-  vi: new Set(['và','của','có','là','trong','cho','không','này','được','đã','với','người','một','khi','như','đến','tôi','bạn','xin','chào','cảm','ơn']),
-  tl: new Set(['ng','ang','mga','sa','ay','na','ko','mo','siya','kami','kayo','sila','ito','iyon','kumusta','salamat','opo','oo','hindi']),
-};
-
-/**
- * High-accuracy binary language detection between the two configured session languages.
- * Tested and verified against scripts and Latin word distributions.
- */
-function detectSpokenLanguage(text, langA, langB) {
-  if (!text || typeof text !== 'string') return null;
-  const normA = normalizeLang(langA);
-  const normB = normalizeLang(langB);
-  if (!normA || !normB || normA === normB) return normA || null;
-
-  const counterA = SCRIPT_COUNTERS[normA];
-  const counterB = SCRIPT_COUNTERS[normB];
-
-  // 1. One language has a non-Latin script (e.g. ko, ja, zh, ar, ur, hi, ru) while the other is Latin (e.g. en, es)
-  if (counterA && !counterB) {
-    const countA = counterA(text);
-    const latinCount = countLatin(text);
-    if (countA > 0) return normA;
-    if (latinCount >= 2) return normB;
-    return null;
-  }
-  if (counterB && !counterA) {
-    const countB = counterB(text);
-    const latinCount = countLatin(text);
-    if (countB > 0) return normB;
-    if (latinCount >= 2) return normA;
-    return null;
-  }
-
-  // 2. Both languages have distinct non-Latin scripts (e.g. ko vs ja, ar vs hi, ru vs ar)
-  if (counterA && counterB) {
-    const countA = counterA(text);
-    const countB = counterB(text);
-    if (countA > countB && countA > 0) return normA;
-    if (countB > countA && countB > 0) return normB;
-    return null;
-  }
-
-  // 3. Both languages use Latin script (e.g. en vs es, en vs de, fr vs it)
-  const words = text.toLowerCase().match(/\b[\p{L}\p{M}]+\b/gu) || [];
-  if (words.length > 0) {
-    const setA = LATIN_PROFILES[normA];
-    const setB = LATIN_PROFILES[normB];
-    let scoreA = 0;
-    let scoreB = 0;
-
-    for (const w of words) {
-      if (setA && setA.has(w)) scoreA++;
-      if (setB && setB.has(w)) scoreB++;
-    }
-
-    // Diacritic language markers
-    if (normA === 'es' || normB === 'es') {
-      if (/[ñáéíóú¿¡]/i.test(text)) (normA === 'es' ? scoreA += 2 : scoreB += 2);
-    }
-    if (normA === 'de' || normB === 'de') {
-      if (/[äöüß]/i.test(text)) (normA === 'de' ? scoreA += 2 : scoreB += 2);
-    }
-    if (normA === 'fr' || normB === 'fr') {
-      if (/[àâçéèêëîïôùûüœæ]/i.test(text)) (normA === 'fr' ? scoreA += 2 : scoreB += 2);
-    }
-    if (normA === 'pt' || normB === 'pt') {
-      if (/[ãõáéíóúâêôç]/i.test(text)) (normA === 'pt' ? scoreA += 2 : scoreB += 2);
-    }
-
-    if (scoreA > scoreB) return normA;
-    if (scoreB > scoreA) return normB;
-  }
-
+function detectScript(text) {
+  if (!text) return null;
+  // Arabic / Urdu / Persian script
+  if (/[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]/u.test(text)) return 'arabic';
+  // Devanagari (Hindi, etc.)
+  if (/[\u0900-\u097F]/u.test(text)) return 'devanagari';
+  // Cyrillic (Russian, Ukrainian, etc.)
+  if (/[\u0400-\u04FF]/u.test(text)) return 'cyrillic';
+  // CJK (Chinese, Japanese, Korean)
+  if (/[\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]/u.test(text)) return 'cjk';
+  // Latin (English, Spanish, French, German, Italian, etc.)
+  if (/[a-zA-Z]/u.test(text)) return 'latin';
   return null;
+}
+
+function getExpectedScriptForLang(langCode) {
+  const norm = normalizeLang(langCode);
+  if (['ur', 'ar', 'fa'].includes(norm)) return 'arabic';
+  if (['hi', 'mr', 'ne'].includes(norm)) return 'devanagari';
+  if (['ru', 'uk', 'bg'].includes(norm)) return 'cyrillic';
+  if (['zh', 'ja', 'ko'].includes(norm)) return 'cjk';
+  return 'latin';
 }
 
 function isTextEcho(inputText, outputText) {
@@ -615,32 +452,13 @@ function isTextEcho(inputText, outputText) {
   const normOut = outputText.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, '').replace(/\s+/g, ' ').trim();
   if (!normIn || !normOut) return false;
 
-  // Cross-script mismatch check: Korean vs Latin, Arabic vs Latin, Devanagari vs Latin, etc. can NEVER be an echo!
-  const hasHangulIn = /[\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]/u.test(normIn);
-  const hasHangulOut = /[\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]/u.test(normOut);
-  if (hasHangulIn !== hasHangulOut && (hasHangulIn || hasHangulOut)) return false;
-
-  const hasArabicIn = /[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]/u.test(normIn);
-  const hasArabicOut = /[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]/u.test(normOut);
-  if (hasArabicIn !== hasArabicOut && (hasArabicIn || hasArabicOut)) return false;
-
-  const hasDevanagariIn = /[\u0900-\u097F]/u.test(normIn);
-  const hasDevanagariOut = /[\u0900-\u097F]/u.test(normOut);
-  if (hasDevanagariIn !== hasDevanagariOut && (hasDevanagariIn || hasDevanagariOut)) return false;
-
-  const hasCyrillicIn = /[\u0400-\u04FF]/u.test(normIn);
-  const hasCyrillicOut = /[\u0400-\u04FF]/u.test(normOut);
-  if (hasCyrillicIn !== hasCyrillicOut && (hasCyrillicIn || hasCyrillicOut)) return false;
-
-  // 1. Direct equality
+  // 1. Direct substring / prefix match (handles streaming partials and CJK scripts)
   if (normIn === normOut) return true;
-
-  // 2. Substring match (require at least 5 characters to avoid matching short common words)
   const shorter = normIn.length <= normOut.length ? normIn : normOut;
   const longer = normIn.length <= normOut.length ? normOut : normIn;
-  if (shorter.length >= 5 && longer.includes(shorter)) return true;
+  if (shorter.length >= 2 && longer.includes(shorter)) return true;
 
-  // 3. Word-level overlap
+  // 2. Word-level overlap
   const inWords = normIn.split(' ').filter(Boolean);
   const outWords = normOut.split(' ').filter(Boolean);
   if (inWords.length > 0 && outWords.length > 0) {
@@ -657,19 +475,19 @@ function isTextEcho(inputText, outputText) {
  * Bidirectional Turn Arbiter
  *
  * Coordinates dual Gemini Live sessions to prevent simultaneous overlapping speech
- * and guarantee 100% precision in language detection and single-speaker arbitration:
- *   • Strictly identifies input language against the two configured languages.
- *   • Enforces strict mutual exclusion: only ONE AI model can ever speak at a time.
- *   • If a model was pre-elected and transcription proves the speaker spoke that model's
- *     target language, the wrong audio is instantly halted in Discord and the correct
- *     model takes over cleanly without double speech.
+ * while guaranteeing no valid translation is ever dropped:
+ *   • Strictly validates detected language codes against the two configured languages
+ *     (ignoring hallucinated 3rd-party codes).
+ *   • Only locks out a session once actual audio is ready to play (so a silent
+ *     session can never mute a session that has audio).
+ *   • Automatically switches if a new speaker responds in the opposite language.
  */
 class TurnArbiter {
   constructor(state, lang1, lang2) {
     this.state = state;
     this.log = getLogger(state.guildId);
-    this.lang1 = normalizeLang(lang1); // Target language of AI-1 (translates from lang2 → lang1)
-    this.lang2 = normalizeLang(lang2); // Target language of AI-2 (translates from lang1 → lang2)
+    this.lang1 = normalizeLang(lang1); // Target language of AI-1
+    this.lang2 = normalizeLang(lang2); // Target language of AI-2
     this.activeWinner = null;
     this.lastWinner = 'AI-1';
     this.lastWinnerAudioAt = 0;
@@ -692,30 +510,27 @@ class TurnArbiter {
     return s?.inputText || other?.inputText || '';
   }
 
-  /**
-   * Determine the spoken language of the current utterance using all available signals:
-   *   1. Explicit languageCode from Gemini transcription (if matching lang1 or lang2).
-   *   2. Text script and vocabulary analysis via detectSpokenLanguage.
-   */
   getInferredSpokenLanguage() {
     const s1 = this.sessions['AI-1'];
     const s2 = this.sessions['AI-2'];
 
-    // 1. Check explicit or previously detected language codes
+    // 1. Explicit languageCode from Gemini transcription
     if (s1.detectedLang) return s1.detectedLang;
     if (s2.detectedLang) return s2.detectedLang;
 
-    // 2. Comprehensive text analysis on combined input transcripts
+    // 2. Script detection from input text (e.g. Urdu/Arabic script vs Latin English script)
     const text1 = s1.inputText || '';
     const text2 = s2.inputText || '';
     const combinedInput = (text1 + ' ' + text2).trim();
 
     if (combinedInput) {
-      const detected = detectSpokenLanguage(combinedInput, this.lang1, this.lang2);
-      if (detected) {
-        if (s1) s1.detectedLang = detected;
-        if (s2) s2.detectedLang = detected;
-        return detected;
+      const script1 = getExpectedScriptForLang(this.lang1);
+      const script2 = getExpectedScriptForLang(this.lang2);
+
+      if (script1 !== script2) {
+        const textScript = detectScript(combinedInput);
+        if (textScript === script1) return this.lang1;
+        if (textScript === script2) return this.lang2;
       }
     }
 
@@ -726,44 +541,28 @@ class TurnArbiter {
     const s = this.sessions[sessionId];
     if (!s) return;
 
-    this.resetTurnTimeout(1200);
+    this.resetTurnTimeout(1000);
 
-    const rawCode = trans.languageCode ? normalizeLang(trans.languageCode) : null;
-    if (rawCode && (rawCode === this.lang1 || rawCode === this.lang2)) {
-      s.detectedLang = rawCode;
+    const detected = trans.languageCode ? normalizeLang(trans.languageCode) : null;
+
+    if (trans.text) s.inputText += (s.inputText ? ' ' : '') + trans.text;
+    // Only trust detectedLang if it matches one of the two configured languages
+    if (detected && (detected === this.lang1 || detected === this.lang2)) {
+      s.detectedLang = detected;
     }
-
-    if (trans.text) {
-      s.inputText += (s.inputText ? ' ' : '') + trans.text;
-      const textDetected = detectSpokenLanguage(s.inputText, this.lang1, this.lang2);
-      if (textDetected) {
-        s.detectedLang = textDetected;
-      }
-    }
-
-    const detected = this.getInferredSpokenLanguage();
 
     // Dynamic anti-echo correction:
-    // If activeWinner has targetLang === detected, that winner would translate to the SAME language
-    // the speaker spoke (e.g. English speaker, but AI-1 was elected whose target is English)!
-    // Correct it immediately: halt any audio in Discord, purge wrong queue, and switch to other AI!
+    // If activeWinner has targetLang === detected, it would translate to the SAME language the speaker spoke!
+    // Correct it immediately by switching to the other session before playback starts!
     if (
       this.activeWinner &&
       detected &&
       detected === this.sessions[this.activeWinner].targetLang
     ) {
-      const wrongId = this.activeWinner;
-      const correctId = this.getOtherId(wrongId);
-      this.log.info(`🔄 [TurnArbiter] Anti-echo correction: speaker spoke ${detected} (same as ${wrongId} target: ${this.sessions[wrongId].targetLang}). Switching to ${correctId}!`);
-
-      // Immediately abort playback in Discord so wrong language NEVER leaks!
-      stopContinuousPlaybackStream(this.state);
-      try { this.state.audioPlayer.stop(true); } catch (e) { /* ignore */ }
-      this.sessions[wrongId].isEcho = true;
-      this.sessions[wrongId].buffer = [];
-
+      const otherId = this.getOtherId(this.activeWinner);
+      this.log.info(`🔄 [TurnArbiter] Anti-echo correction: speaker spoke ${detected} (same as ${this.activeWinner} target). Switching to ${otherId}!`);
       this.activeWinner = null;
-      this.electWinner(correctId, 'same-language correction');
+      this.electWinner(otherId, 'same-language correction');
       return;
     }
 
@@ -785,7 +584,7 @@ class TurnArbiter {
     const s = this.sessions[sessionId];
     if (!s) return;
 
-    this.resetTurnTimeout(1200);
+    this.resetTurnTimeout(1000);
 
     if (trans.text) s.outputText += (s.outputText ? ' ' : '') + trans.text;
     if (trans.languageCode) s.outputLang = normalizeLang(trans.languageCode);
@@ -795,17 +594,6 @@ class TurnArbiter {
       s.isEcho = true;
       s.buffer = [];
       this.log.debug(`🚫 [TurnArbiter] ${sessionId} marked as echo (input="${refInput}", output="${s.outputText}")`);
-
-      // If the echoing session was actively elected, switch to the other session immediately!
-      if (this.activeWinner === sessionId) {
-        const correctId = this.getOtherId(sessionId);
-        this.log.info(`🔄 [TurnArbiter] Echo detected on active winner ${sessionId}. Immediately aborting and electing ${correctId}!`);
-        stopContinuousPlaybackStream(this.state);
-        try { this.state.audioPlayer.stop(true); } catch (e) { /* ignore */ }
-        this.activeWinner = null;
-        this.electWinner(correctId, 'echo correction');
-        return;
-      }
     }
 
     this.tryDecide();
@@ -852,14 +640,14 @@ class TurnArbiter {
     }
 
     // Verified by detected spoken language:
-    // Spoken is lang2 (e.g. Korean) → AI-1 translates to lang1 (English)
+    // Spoken is lang2 (e.g. Urdu) -> AI-1 translates to lang1 (English)
     if (detectedSpokenLang === this.lang2 && hasAudio1) {
       s2.buffer = [];
       this.electWinner('AI-1', `spoken is ${this.lang2} → translating to ${this.lang1}`);
       return;
     }
 
-    // Spoken is lang1 (e.g. English) → AI-2 translates to lang2 (Korean)
+    // Spoken is lang1 (e.g. English) -> AI-2 translates to lang2 (Urdu)
     if (detectedSpokenLang === this.lang1 && hasAudio2) {
       s1.buffer = [];
       this.electWinner('AI-2', `spoken is ${this.lang1} → translating to ${this.lang2}`);
@@ -881,9 +669,8 @@ class TurnArbiter {
       return;
     }
 
-    // Fallback decision (only when speaker has paused talking and timeout elapsed)
     if (forceFallback) {
-      // If echoTargetLanguage:false suppressed one session completely:
+      // If one session produced audio and the other didn't (echoTargetLanguage:false suppressed the loser)
       if (hasAudio1 && !hasAudio2 && !s1Disqualified) {
         this.electWinner('AI-1', 'single audio producer (echoTargetLanguage suppressed AI-2)');
         return;
@@ -893,39 +680,24 @@ class TurnArbiter {
         return;
       }
 
-      // Check output text script hints
-      if (s1.outputText || s2.outputText) {
-        const outScript1 = detectSpokenLanguage(s1.outputText, this.lang1, this.lang2);
-        const outScript2 = detectSpokenLanguage(s2.outputText, this.lang1, this.lang2);
-        if (outScript1 === this.lang1 && hasAudio1) {
-          this.electWinner('AI-1', 'AI-1 output matches target language');
-          return;
-        }
-        if (outScript2 === this.lang2 && hasAudio2) {
-          this.electWinner('AI-2', 'AI-2 output matches target language');
-          return;
-        }
-      }
-
-      // If one session has substantial audio and the other has near zero
+      // If both have audio: compare buffer volume / disqualifications
       if (hasAudio1 && hasAudio2) {
-        if (s1.buffer.length >= s2.buffer.length * 3 && s1.buffer.length >= 3 && !s1Disqualified) {
-          this.electWinner('AI-1', `substantial audio volume difference (${s1.buffer.length} vs ${s2.buffer.length})`);
+        if (!s1Disqualified && s2Disqualified) {
+          this.electWinner('AI-1', 'AI-2 disqualified');
           return;
         }
-        if (s2.buffer.length >= s1.buffer.length * 3 && s2.buffer.length >= 3 && !s2Disqualified) {
-          this.electWinner('AI-2', `substantial audio volume difference (${s2.buffer.length} vs ${s1.buffer.length})`);
+        if (!s2Disqualified && s1Disqualified) {
+          this.electWinner('AI-2', 'AI-1 disqualified');
           return;
         }
-        // Do NOT blindly guess — wait for transcription to arrive
-        this.log.debug(`⏳ [TurnArbiter] Both sessions buffered audio (${s1.buffer.length} vs ${s2.buffer.length}), awaiting transcript verification`);
+        // Pick session with longer audio buffer (translating session produces full audio stream)
+        const pick = s2.buffer.length > s1.buffer.length ? 'AI-2' : 'AI-1';
+        this.electWinner(pick, 'buffer volume fallback');
         return;
       }
 
-      const pick = (hasAudio1 && !s1Disqualified) ? 'AI-1' : ((hasAudio2 && !s2Disqualified) ? 'AI-2' : null);
-      if (pick) {
-        this.electWinner(pick, 'single valid audio producer');
-      }
+      const pick = hasAudio1 ? 'AI-1' : 'AI-2';
+      this.electWinner(pick, 'fallback timeout');
     }
   }
 
@@ -935,19 +707,18 @@ class TurnArbiter {
       this.decisionTimer = null;
     }
 
-    // If switching winners mid-turn, abort any audio already playing from the previous session!
+    // If switching winners mid-turn, purge any audio already queued by the other session
+    // so both languages are NEVER played in the same turn!
     if (this.activeWinner && this.activeWinner !== sessionId) {
-      this.log.info(`🧹 [TurnArbiter] Switching winner from ${this.activeWinner} to ${sessionId} (${reason}) — aborting previous playback stream`);
-      stopContinuousPlaybackStream(this.state);
-      try {
-        this.state.audioPlayer.stop(true);
-      } catch (e) { /* ignore */ }
+      if (this.state.gatedPlaybackQueue) {
+        this.state.gatedPlaybackQueue = [];
+      }
+      this.log.info(`🧹 [TurnArbiter] Purged previous winner (${this.activeWinner}) queue before electing ${sessionId}`);
     }
 
     this.activeWinner = sessionId;
     this.lastWinner = sessionId;
     this.lastWinnerAudioAt = Date.now();
-    this.state.currentlyPlayingWinner = sessionId;
 
     const winner = this.sessions[sessionId];
     const otherId = this.getOtherId(sessionId);
@@ -957,11 +728,10 @@ class TurnArbiter {
     this.log.info(`🎯 [TurnArbiter] ${sessionId} ELECTED (${reason}) → translating to ${winner.targetLang}`);
 
     // Flush buffered audio chunks from the single elected winner
-    const chunks = winner.buffer;
-    winner.buffer = [];
-    for (const chunk of chunks) {
-      pushAudioToPlayback(this.state, chunk, sessionId);
+    for (const chunk of winner.buffer) {
+      pushAudioToPlayback(this.state, chunk);
     }
+    winner.buffer = [];
   }
 
   handleAudio(sessionId, pcmBuffer) {
@@ -970,17 +740,12 @@ class TurnArbiter {
 
     this.resetTurnTimeout(1200);
 
-    // Mutual exclusion: if another session is actively speaking in Discord, drop this session's audio
-    if (this.state.currentlyPlayingWinner && this.state.currentlyPlayingWinner !== sessionId) {
-      s.buffer = [];
-      return;
-    }
-
     // Check if this session was already identified as echoing
     const refInput = this.getReferenceInputText(sessionId);
     if (s.isEcho || (refInput && s.outputText && isTextEcho(refInput, s.outputText))) {
       s.isEcho = true;
       s.buffer = [];
+      // If the other session has buffered audio, elect the other session immediately
       this.tryDecide(true);
       return;
     }
@@ -988,7 +753,7 @@ class TurnArbiter {
     if (this.activeWinner) {
       if (this.activeWinner === sessionId) {
         this.lastWinnerAudioAt = Date.now();
-        pushAudioToPlayback(this.state, pcmBuffer, sessionId);
+        pushAudioToPlayback(this.state, pcmBuffer);
       } else {
         // Drop audio from the loser session — keep buffer empty so it can never leak audio
         s.buffer = [];
@@ -1000,21 +765,13 @@ class TurnArbiter {
     s.buffer.push(pcmBuffer);
     this.tryDecide(false);
 
-    // Decision timer: wait for user speech pause before evaluating fallback
+    // 450ms decision window allows Gemini language detection and transcription to arrive
+    // (Turn-Gated Playback holds audio while user speaks anyway, so this causes zero listener delay)
     if (!this.activeWinner && !this.decisionTimer) {
       this.decisionTimer = setTimeout(() => {
         this.decisionTimer = null;
-        const sinceSpeech = Date.now() - (this.state.lastUserSpeechTime || 0);
-        if (sinceSpeech >= SPEAKER_PAUSE_THRESHOLD_MS) {
-          this.tryDecide(true);
-        } else {
-          // Defer fallback while speaker is still talking
-          this.decisionTimer = setTimeout(() => {
-            this.decisionTimer = null;
-            this.tryDecide(true);
-          }, 350);
-        }
-      }, 500);
+        this.tryDecide(true);
+      }, 450);
     }
   }
 
@@ -1040,19 +797,10 @@ class TurnArbiter {
   }
 
   endTurn() {
-    // If playback is actively running in Discord, do NOT end turn yet — let the audio finish playing cleanly!
-    const isPlaying = this.state.audioPlayer?.state?.status === AudioPlayerStatus.Playing ||
-                      Boolean(this.state.playbackStream && !this.state.playbackStream.destroyed && !this.state.playbackStream.writableEnded);
-    const sinceLastWinnerAudio = Date.now() - (this.lastWinnerAudioAt || 0);
-
-    if (this.activeWinner && (isPlaying || sinceLastWinnerAudio < 800)) {
-      this.resetTurnTimeout(500);
-      return;
-    }
-
     if (this.decisionTimer) {
       clearTimeout(this.decisionTimer);
       this.decisionTimer = null;
+      // Flush any undecided buffered audio before ending turn so nothing is ever lost
       this.tryDecide(true);
     }
     if (this.turnTimeout) {
@@ -1069,7 +817,6 @@ class TurnArbiter {
     );
 
     this.activeWinner = null;
-    this.state.currentlyPlayingWinner = null;
     for (const s of Object.values(this.sessions)) {
       s.buffer = [];
       s.isEcho = false;
@@ -1079,7 +826,7 @@ class TurnArbiter {
     }
 
     if (hadActivity) {
-      this.log.debug(`🔄 [TurnArbiter] Turn ended cleanly — ready for next utterance`);
+      this.log.debug(`🔄 [TurnArbiter] Turn ended — ready for next utterance`);
     }
   }
 
@@ -1133,9 +880,8 @@ async function createSessionInstance(state, targetLangCode, sessionLabel, isBidi
         try {
           if (sessionRef?._closedIntentionally) return;
 
-          const inputTrans = message?.serverContent?.interimInputTranscription || message?.serverContent?.inputTranscription;
-          if (inputTrans && state.arbiter) {
-            state.arbiter.handleInputTranscription(sessionLabel, inputTrans);
+          if (message?.serverContent?.inputTranscription && state.arbiter) {
+            state.arbiter.handleInputTranscription(sessionLabel, message.serverContent.inputTranscription);
           }
           if (message?.serverContent?.outputTranscription && state.arbiter) {
             state.arbiter.handleOutputTranscription(sessionLabel, message.serverContent.outputTranscription);
@@ -1153,7 +899,7 @@ async function createSessionInstance(state, targetLangCode, sessionLabel, isBidi
                 if (state.arbiter) {
                   state.arbiter.handleAudio(sessionLabel, pcmData);
                 } else {
-                  pushAudioToPlayback(state, pcmData, sessionLabel);
+                  pushAudioToPlayback(state, pcmData);
                 }
               }
             }
@@ -1541,7 +1287,6 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
       session2: null,
       sessions: [],
       arbiter: null,
-      currentlyPlayingWinner: null,
       isRunning: true,
       isReconnecting: false,
       startTime: Date.now(),
@@ -1846,9 +1591,6 @@ async function cleanupAll() {
 
 module.exports = {
   LIVE_TRANSLATE_MODEL_ID,
-  TurnArbiter,
-  detectSpokenLanguage,
-  isTextEcho,
   startTranslation,
   stopTranslation,
   isTranslationActive,
