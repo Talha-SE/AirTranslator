@@ -658,10 +658,10 @@ const buildNvidiaPayload = (p) => {
         model: p.model,
         messages: p.messages,
         temperature: typeof p.temperature === 'number' ? p.temperature : 0.1,
-        max_tokens: p.max_tokens,
+        max_tokens: Math.max(1024, p.max_tokens || 512),
     };
     if (p.top_p != null) out.top_p = p.top_p;
-    if (Array.isArray(p.stop) && p.stop.length) out.stop = p.stop;
+    if (Array.isArray(p.stop) && p.stop.length) out.stop = p.stop.slice(0, 4);
     if (p.random_seed != null) out.seed = p.random_seed;
     return out;
 };
