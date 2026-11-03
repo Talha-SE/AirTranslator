@@ -4,7 +4,8 @@ const { translateText, detectLanguage } = require('../services/mistralService');
 const { getLanguageDisplayName, getLanguageFlag } = require('../utils/flagMapping');
 const { AUTO_DETECT_LANGUAGE } = require('../utils/constants');
 
-const TRANSLATE_MODEL = 'mistral-large-latest';
+const TRANSLATE_MODEL = 'nvidia/nemotron-3.5-super-vl-120b-a12b';
+const TRANSLATE_FALLBACK_MODEL = 'mistral-code-latest';
 
 module.exports = {
     data: new ContextMenuCommandBuilder()
@@ -52,7 +53,7 @@ module.exports = {
 
                 try {
                     const toneSettings = message.guild ? await getToneSettings(message.guild.id, message.channel.id) : false;
-                    const translated = await translateText(message.content, langLower, sourceLanguage, toneSettings, undefined, TRANSLATE_MODEL);
+                    const translated = await translateText(message.content, langLower, sourceLanguage, toneSettings, undefined, TRANSLATE_MODEL, TRANSLATE_FALLBACK_MODEL);
                     if (translated && translated.trim()) {
                         translations.push({ lang: langLower, text: translated.trim() });
                     }

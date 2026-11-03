@@ -1917,31 +1917,35 @@ CRITICAL RULES:
             temperature: 0.1, // Low temperature for precise text extraction
         });
 
-        // Primary: Mistral vision (accepts a remote image URL).
-        // Retry/fallback: NVIDIA vision model — llama-3.2-vision requires the
-        // image as a base64 data URL, so we fetch + encode it first.
+        // Primary: NVIDIA Nemotron 3.5 Super VL (ultra-fast, no thinking, handles images directly).
+        // Fallback: Mistral vision (mistral-small-latest).
         let response;
-        try {
+        if (NVIDIA_API_KEY) {
+            try {
+                console.log(`🚀 [Vision] Primary attempt using NVIDIA Nemotron 3.5 (${NVIDIA_VISION_MODEL})...`);
+                const dataUrl = await imageUrlToDataUrl(imageUrl);
+                const nvMessages = JSON.parse(JSON.stringify(visionMessages));
+                const imgPart = nvMessages[0].content.find((c) => c.type === 'image_url');
+                if (imgPart) imgPart.image_url.url = dataUrl;
+                response = await axiosMistral.post(
+                    NVIDIA_API_URL,
+                    buildNvidiaPayload(buildVisionPayload(NVIDIA_VISION_MODEL, nvMessages)),
+                    { headers: { 'Authorization': `Bearer ${NVIDIA_API_KEY}`, 'Content-Type': 'application/json' } }
+                );
+            } catch (nvidiaErr) {
+                const status = nvidiaErr.response?.status;
+                console.warn(`⚠️ [Vision] NVIDIA vision failed (status ${status || 'network'}). Retrying with Mistral vision fallback...`);
+                response = await axiosMistral.post(
+                    mistralAPIUrl,
+                    buildVisionPayload('mistral-small-latest'),
+                    { headers: { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json' } }
+                );
+            }
+        } else {
             response = await axiosMistral.post(
                 mistralAPIUrl,
                 buildVisionPayload('mistral-small-latest'),
                 { headers: { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json' } }
-            );
-        } catch (primaryErr) {
-            const status = primaryErr.response?.status;
-            console.warn(`⚠️ [Vision] Mistral image analysis failed (status ${status || 'network'}). Retrying with NVIDIA vision (${NVIDIA_VISION_MODEL})...`);
-            if (!NVIDIA_API_KEY) {
-                console.error('❌ [Vision] NVIDIA_API_KEY not set — cannot use vision fallback.');
-                throw primaryErr;
-            }
-            const dataUrl = await imageUrlToDataUrl(imageUrl);
-            const nvMessages = JSON.parse(JSON.stringify(visionMessages));
-            const imgPart = nvMessages[0].content.find((c) => c.type === 'image_url');
-            if (imgPart) imgPart.image_url.url = dataUrl;
-            response = await axiosMistral.post(
-                NVIDIA_API_URL,
-                buildVisionPayload(NVIDIA_VISION_MODEL, nvMessages),
-                { headers: { 'Authorization': `Bearer ${NVIDIA_API_KEY}`, 'Content-Type': 'application/json' } }
             );
         }
 

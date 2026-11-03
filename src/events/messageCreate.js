@@ -102,7 +102,7 @@ async function translatePremiumMessage(serverId) {
             'en',
             false,
             undefined,
-            'mistral-medium-2508',
+            'nvidia/nemotron-3.5-super-vl-120b-a12b',
             'premium-button-message-create',
             { forceEscapedLineBreaks: true }
         );
@@ -179,7 +179,7 @@ async function translateLimitReachedMessage(serverId, freeTranslationLimit) {
             'en',
             false,
             undefined,
-            'mistral-medium-2508',
+            'nvidia/nemotron-3.5-super-vl-120b-a12b',
             'limit-message-create'
         );
 
@@ -263,7 +263,7 @@ You'll be redirected to the Top.gg bot page 🚀`;
             'en',
             false,
             undefined,
-            'mistral-medium-2508',
+            'nvidia/nemotron-3.5-super-vl-120b-a12b',
             'vote-button-message-create',
             { forceEscapedLineBreaks: true }
         );

@@ -368,7 +368,7 @@ async function translatePremiumMessage(serverId) {
             'en',
             false,
             undefined,
-            'mistral-medium-2508',
+            'nvidia/nemotron-3.5-super-vl-120b-a12b',
             'premium-button',
             { forceEscapedLineBreaks: true }
         );
@@ -469,7 +469,7 @@ You'll be redirected to the Top.gg bot page 🚀`;
             'en',
             false,
             undefined,
-            'mistral-medium-2508',
+            'nvidia/nemotron-3.5-super-vl-120b-a12b',
             'vote-button',
             { forceEscapedLineBreaks: true }
         );
@@ -1498,6 +1498,7 @@ client.on(Events.InteractionCreate, async interaction => {
                         'english',
                         false,
                         undefined,
+                        'nvidia/nemotron-3.5-super-vl-120b-a12b',
                         'mistral-code-latest'
                     );
 
@@ -1551,6 +1552,7 @@ client.on(Events.InteractionCreate, async interaction => {
                             'english',
                             false,
                             undefined,
+                            'nvidia/nemotron-3.5-super-vl-120b-a12b',
                             'mistral-code-latest'
                         );
                         containerComponents.push({ type: 10, content: `**${translatedTitle}**` });
