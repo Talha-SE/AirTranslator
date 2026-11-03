@@ -604,51 +604,15 @@ async function translateAndReply(message, languages, options = {}) {
         
         if (targetLanguagesArray.length === 0) return;
         
-        // Single API call for all languages with automatic failover
+        // Single API call for all languages with automatic failover (NVIDIA 3.5 primary -> 6-key Mistral fallback)
         const translations = await translationQueue.push(async () => {
             const toneSettings = await getToneSettings(message.guild.id, message.channel.id);
-            
-            // Round-robin: get rotated keys starting from next in sequence
-            const { keys: activeApiKeys, keyIndex, totalKeys } = translationQueueService.getNextApiKey();
-
-            // Try each API key until one succeeds
-            let lastError = null;
-            for (let i = 0; i < activeApiKeys.length; i++) {
-                const apiKey = activeApiKeys[i];
-                const keySuffix = apiKey ? apiKey.slice(-4) : 'undefined';
-                try {
-                    console.log(`🔄 [Translation] Batch translating ${targetLanguagesArray.length} languages using Key ${keyIndex} of ${totalKeys} → ***${keySuffix}`);
-                    
-                    const result = await translateTextToMultipleLanguages(
-                        message.content,
-                        targetLanguagesArray,
-                        null, // Let model auto-detect source language
-                        toneSettings,
-                        apiKey
-                    );
-                    
-                    console.log(`✅ [Translation] Success with Key ${keyIndex} of ${totalKeys} → ***${keySuffix}: ${Object.keys(result).length} translations`);
-                    return result;
-                    
-                } catch (error) {
-                    lastError = error;
-                    const isLastKey = i === activeApiKeys.length - 1;
-                    
-                    if (!isLastKey) {
-                        const nextSuffix = activeApiKeys[i + 1] ? activeApiKeys[i + 1].slice(-4) : 'undefined';
-                        console.warn(`⚠️ [Translation] Key ${keyIndex} of ${totalKeys} → ***${keySuffix} failed (${error?.message}), trying Key ${keyIndex + 1 <= totalKeys ? keyIndex + 1 : 1} → ***${nextSuffix}...`);
-                    } else {
-                        console.error(`❌ [Translation] All API keys exhausted. Last error:`, error?.message);
-                    }
-                }
-            }
-            
-            // If all API keys failed, throw the last error
-            if (lastError) {
-                throw lastError;
-            }
-            
-            return {}; // Return empty object if no translations succeeded
+            return await translationQueueService.translateWithFailover(
+                message.content,
+                targetLanguagesArray,
+                null,
+                toneSettings
+            );
         });
         
         // Record analytics for successful translations

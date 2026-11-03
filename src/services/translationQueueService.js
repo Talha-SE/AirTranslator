@@ -1,5 +1,5 @@
 const PendingTranslation = require('../models/PendingTranslation');
-const { translateText, translateTextToMultipleLanguages } = require('./mistralService');
+const mistralService = require('./mistralService');
 
 class TranslationQueueService {
     constructor() {
@@ -33,6 +33,69 @@ class TranslationQueueService {
         }
         return { keys: rotated, keyIndex: primaryKeyNumber, totalKeys: keys.length };
     }
+    /**
+     * Translates content to multiple languages with NVIDIA Nemotron 3.5 as the primary model,
+     * seamlessly falling back to the 6 rotating Mistral API keys (with mistral-code-latest) if NVIDIA fails.
+     */
+    async translateWithFailover(content, targetLanguages, sourceLanguage = null, toneSettings = null) {
+        // 1. Primary: NVIDIA Nemotron 3.5 Super VL (ultra-fast, using 1 NVIDIA API key)
+        if (process.env.NVIDIA_API_KEY) {
+            try {
+                console.log(`🚀 [Auto-Translation] Primary attempt using NVIDIA Nemotron 3.5 (${targetLanguages.length} languages)`);
+                const result = await mistralService.translateTextToMultipleLanguages(
+                    content,
+                    targetLanguages,
+                    sourceLanguage,
+                    toneSettings,
+                    undefined, // Routes to NVIDIA_API_KEY
+                    'nvidia/nemotron-3.5-super-vl-120b-a12b'
+                );
+                if (result && Object.keys(result).length > 0) {
+                    console.log(`✅ [Auto-Translation] Primary NVIDIA success: ${Object.keys(result).length} translations`);
+                    return result;
+                }
+            } catch (nvidiaErr) {
+                console.warn(`⚠️ [Auto-Translation] Primary NVIDIA model failed (${nvidiaErr?.message}). Falling back to Mistral multi-key pool...`);
+            }
+        }
+
+        // 2. Fallback: Rotating pool of 6 Mistral API keys with mistral-code-latest
+        const { keys: activeApiKeys, keyIndex, totalKeys } = this.getNextApiKey();
+        let lastError = null;
+
+        for (let i = 0; i < activeApiKeys.length; i++) {
+            const apiKey = activeApiKeys[i];
+            const keySuffix = apiKey ? apiKey.slice(-4) : 'undefined';
+            try {
+                console.log(`🔄 [Auto-Translation Fallback] Translating using Mistral Key ${keyIndex} of ${totalKeys} (***${keySuffix}) with mistral-code-latest`);
+                const result = await mistralService.translateTextToMultipleLanguages(
+                    content,
+                    targetLanguages,
+                    sourceLanguage,
+                    toneSettings,
+                    apiKey,
+                    'mistral-code-latest'
+                );
+                if (result && Object.keys(result).length > 0) {
+                    console.log(`✅ [Auto-Translation Fallback] Success with Mistral Key ${keyIndex} of ${totalKeys} (***${keySuffix}): ${Object.keys(result).length} translations`);
+                    return result;
+                }
+            } catch (mistralErr) {
+                lastError = mistralErr;
+                const isLast = i === activeApiKeys.length - 1;
+                if (!isLast) {
+                    const nextSuffix = activeApiKeys[i + 1] ? activeApiKeys[i + 1].slice(-4) : 'undefined';
+                    console.warn(`⚠️ [Auto-Translation Fallback] Mistral Key ${keyIndex} (***${keySuffix}) failed (${mistralErr?.message}), trying next key (***${nextSuffix})...`);
+                } else {
+                    console.error(`❌ [Auto-Translation Fallback] All Mistral fallback keys exhausted. Last error: ${mistralErr?.message}`);
+                }
+            }
+        }
+
+        if (lastError) throw lastError;
+        return {};
+    }
+
 
     /**
      * Adds a message to the translation queue
@@ -81,43 +144,13 @@ class TranslationQueueService {
                     message.lastAttemptAt = new Date();
                     await message.save();
 
-                    // Round-robin: get rotated keys starting from next in sequence
-                    const { keys: activeApiKeys, keyIndex, totalKeys } = this.getNextApiKey();
+                    const translations = await this.translateWithFailover(
+                        message.content,
+                        message.targetLanguages,
+                        message.sourceLanguage || null,
+                        null
+                    );
 
-                    // Try each API key until one succeeds (single batch call for all languages)
-                    let translations = {};
-                    let lastError = null;
-                    
-                    for (let i = 0; i < activeApiKeys.length; i++) {
-                        try {
-                            const keySuffix = activeApiKeys[i] ? activeApiKeys[i].slice(-4) : 'undefined';
-                            console.log(`🔄 [Queue] Batch translating ${message.targetLanguages.length} languages using Key ${keyIndex} of ${totalKeys} → ***${keySuffix}`);
-                            
-                            translations = await translateTextToMultipleLanguages(
-                                message.content,
-                                message.targetLanguages,
-                                null, // auto-detect
-                                null, // tone settings
-                                activeApiKeys[i]
-                            );
-                            
-                            console.log(`✅ [Queue] Success with Key ${keyIndex} of ${totalKeys} → ***${keySuffix}: ${Object.keys(translations).length} translations`);
-                            break; // Success, exit retry loop
-                            
-                        } catch (error) {
-                            lastError = error;
-                            const isLastKey = i === activeApiKeys.length - 1;
-                            
-                            if (!isLastKey) {
-                                const nextKeySuffix = activeApiKeys[i + 1] ? activeApiKeys[i + 1].slice(-4) : 'undefined';
-                                console.warn(`⚠️ [Queue] Key ${keyIndex} of ${totalKeys} → ***${activeApiKeys[i].slice(-4)} failed (${error?.message}), trying next...`);
-                            } else {
-                                console.error(`❌ [Queue] All API keys failed. Last error:`, error?.message);
-                                throw error; // Re-throw on last attempt
-                            }
-                        }
-                    }
-                    
                     // Process translations
                     for (const [language, translation] of Object.entries(translations)) {
                         if (translation && translation.length > 0) {

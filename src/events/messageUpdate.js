@@ -179,30 +179,14 @@ module.exports = async (client, message) => {
             return;
         }
 
-        // Translate the edited content
+        // Translate the edited content (NVIDIA 3.5 primary -> 6-key Mistral fallback)
         const toneSettings = await getToneSettings(message.guild.id, message.channel.id);
-        const { keys: activeApiKeys, keyIndex, totalKeys } = translationQueueService.getNextApiKey();
-
-        let translations = {};
-        for (let i = 0; i < activeApiKeys.length; i++) {
-            const apiKey = activeApiKeys[i];
-            try {
-                translations = await translateTextToMultipleLanguages(
-                    message.content,
-                    targetLanguagesArray,
-                    detectedLanguage,
-                    toneSettings,
-                    apiKey
-                );
-                break;
-            } catch (error) {
-                const isLastKey = i === activeApiKeys.length - 1;
-                if (isLastKey) {
-                    console.error(`❌ [MessageUpdate] All API keys failed:`, error?.message);
-                    return;
-                }
-            }
-        }
+        const translations = await translationQueueService.translateWithFailover(
+            message.content,
+            targetLanguagesArray,
+            detectedLanguage,
+            toneSettings
+        );
 
         // Build new translation entries
         const translationEntries = Object.entries(translations).filter(([, t]) => typeof t === 'string' && t.length > 0);

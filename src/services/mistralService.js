@@ -634,12 +634,12 @@ const analyzeToneContext = (text) => {
 // ─────────────────────────────────────────────────────────────────────────────
 const NVIDIA_API_URL = 'https://integrate.api.nvidia.com/v1/chat/completions';
 const NVIDIA_API_KEY = process.env.NVIDIA_API_KEY || '';
-const NVIDIA_FALLBACK_MODEL = 'nvidia/nemotron-3-super-120b-a12b';
+const NVIDIA_FALLBACK_MODEL = 'nvidia/nemotron-3.5-super-vl-120b-a12b';
 // NVIDIA-hosted vision model — retry/fallback for image OCR (flag reactions).
 // Replaces the omni model, which sits on a heavily-throttled 16-request worker
 // and returns 500/503 under load. llama-3.2-11b-vision accepts `image_url`
 // content (as a base64 data URL) on the same OpenAI-compatible endpoint.
-const NVIDIA_VISION_MODEL = 'meta/llama-3.2-11b-vision-instruct';
+const NVIDIA_VISION_MODEL = 'nvidia/nemotron-3.5-super-vl-120b-a12b';
 
 // Download a remote image URL and convert it to a base64 data URL. Required
 // because NVIDIA's llama-3.2-vision does not accept remote https image URLs.
@@ -672,7 +672,7 @@ const buildNvidiaPayload = (p) => {
 const RETRY_MODELS = {
         // Auto-translation retry/fallback model (used when the primary
         // codestral-2501 returns 429/5xx). NVIDIA-hosted, OpenAI-compatible.
-        alternate: NVIDIA_VISION_MODEL,
+        alternate: 'mistral-code-latest',
 };
 
 // `alternateModel` lets callers (e.g. flag translation) pick their own retry
@@ -756,7 +756,9 @@ const mistralAPIUrl = 'https://api.mistral.ai/v1/chat/completions';
 // exhausted). Switched auto-translation to codestral-2501, which the latency
 // sweep (test_latency_mistral.js) confirmed is the fastest (~470ms) with clean
 // translation-only output.
-const TRANSLATION_MODEL = 'mistral-code-latest';
+const PRIMARY_AUTO_TRANSLATION_MODEL = 'nvidia/nemotron-3.5-super-vl-120b-a12b';
+const FALLBACK_AUTO_TRANSLATION_MODEL = 'mistral-code-latest';
+const TRANSLATION_MODEL = PRIMARY_AUTO_TRANSLATION_MODEL;
 //const TRANSLATION_MODEL = 'ministral-14b-latest'; // ← was here (slower ~1350ms, adds commentary)
 //const TRANSLATION_MODEL = 'mistral-medium-latest'; // ← was here (429, paid tier)
 //const TRANSLATION_MODEL = 'mistral-small-2506';   // ← DEPRECATED (Mistral Small 3.2)
