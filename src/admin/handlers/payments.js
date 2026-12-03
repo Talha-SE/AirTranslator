@@ -564,13 +564,12 @@ async function handleGumroadWebhook(data, res) {
             extractGumroadField(data, ['Discord Server ID 3 (Optional)', 'Discord Server ID 3', 'serverId3', 'server_id_3'])
         ];
         // Flatten any comma/space-separated IDs and deduplicate valid Discord snowflake IDs (max 3)
-        const discordServerIds = [...new Set(
+        let discordServerIds = [...new Set(
             serverIdCandidates
                 .flatMap(val => String(val || '').split(/[\s,]+/))
                 .map(id => id.trim())
                 .filter(id => /^\d{17,20}$/.test(id))
         )].slice(0, 3);
-        const discordServerId = discordServerIds.join(', ') || serverIdCandidates.find(Boolean) || '';
 
         const resourceName = String(data.resource_name || 'sale').toLowerCase().trim();
         const isRefunded = String(data.refunded || '').toLowerCase() === 'true';
@@ -609,6 +608,16 @@ async function handleGumroadWebhook(data, res) {
             return;
         }
 
+        // Preserve any additional servers added later via the dashboard (up to 3) across renewals/cancellations
+        if (existingPayment?.discordServerId) {
+            const existingSavedIds = String(existingPayment.discordServerId)
+                .split(/[\s,]+/)
+                .map(id => id.trim())
+                .filter(id => /^\d{17,20}$/.test(id));
+            discordServerIds = [...new Set([...discordServerIds, ...existingSavedIds])].slice(0, 3);
+        }
+        const discordServerId = discordServerIds.join(', ') || serverIdCandidates.find(Boolean) || '';
+
         const status = isEnded ? 'expired' : (isCancelledPendingEnd ? 'cancelled' : 'active');
         const notes = `Gumroad ${resourceName} | Email: ${data.email || 'N/A'} | UserID: ${discordUserId || 'N/A'} | ServerID: ${discordServerId || 'N/A'}`;
 
@@ -643,24 +652,46 @@ async function handleGumroadWebhook(data, res) {
 
         // Automate server premium activation / expiration for up to 3 servers
         if (discordServerIds.length > 0) {
+            const ONE_DAY_MS = 24 * 60 * 60 * 1000;
             for (const targetServerId of discordServerIds) {
                 const serverSettings = await monetizationService.getServerSettings(targetServerId);
                 if (isEnded) {
-                    serverSettings.isExempt = false;
-                    serverSettings.exemptUntil = null;
-                    serverSettings.isRestricted = true;
-                    await monetizationService.updateServerSettings(targetServerId, serverSettings);
-                    console.log(`⏰ [Gumroad] Revoked premium for server ${targetServerId} (${resourceName})`);
+                    if (isRefunded || isDisputed) {
+                        // Immediate revocation for refunds or disputes
+                        serverSettings.isExempt = false;
+                        serverSettings.exemptUntil = null;
+                        serverSettings.isRestricted = true;
+                        await monetizationService.updateServerSettings(targetServerId, serverSettings);
+                        console.log(`⏰ [Gumroad] Immediately revoked premium for server ${targetServerId} (${isRefunded ? 'refunded' : 'disputed'})`);
+                    } else {
+                        // Normal subscription_ended: allow 24-hour grace window before downgrading to Free
+                        const currentExpiry = serverSettings.exemptUntil ? new Date(serverSettings.exemptUntil).getTime() : 0;
+                        const graceCutoff = Date.now() + ONE_DAY_MS;
+                        if (currentExpiry <= Date.now()) {
+                            serverSettings.isExempt = false;
+                            serverSettings.exemptUntil = null;
+                            serverSettings.isRestricted = true;
+                            await monetizationService.updateServerSettings(targetServerId, serverSettings);
+                            console.log(`⏰ [Gumroad] Downgraded server ${targetServerId} to Free after expiry (${resourceName})`);
+                        } else {
+                            serverSettings.exemptUntil = new Date(Math.min(currentExpiry, graceCutoff));
+                            await monetizationService.updateServerSettings(targetServerId, serverSettings);
+                            console.log(`⏳ [Gumroad] Subscription ended for ${targetServerId}; 24h grace active until ${serverSettings.exemptUntil.toISOString()}`);
+                        }
+                    }
                 } else if (!isCancelledPendingEnd) {
-                    const baseTime = (serverSettings.exemptUntil && new Date(serverSettings.exemptUntil).getTime() > Date.now())
-                        ? new Date(serverSettings.exemptUntil).getTime()
-                        : Date.now();
+                    // Initial purchase or automatic renewal: full plan days + 24h grace (without stacking extra grace days)
+                    const currentExpiry = serverSettings.exemptUntil ? new Date(serverSettings.exemptUntil).getTime() : 0;
+                    const baseDays = Math.max(1, durationDays - 1);
+                    const newExpiryMs = currentExpiry > Date.now()
+                        ? Math.max(Date.now() + durationDays * ONE_DAY_MS, currentExpiry + baseDays * ONE_DAY_MS)
+                        : Date.now() + durationDays * ONE_DAY_MS;
                     serverSettings.isExempt = true;
                     serverSettings.isRestricted = false;
                     serverSettings.premiumJoinedAt = serverSettings.premiumJoinedAt || new Date();
-                    serverSettings.exemptUntil = new Date(baseTime + durationDays * 24 * 60 * 60 * 1000);
+                    serverSettings.exemptUntil = new Date(newExpiryMs);
                     await monetizationService.updateServerSettings(targetServerId, serverSettings);
-                    console.log(`✅ [Gumroad] Enabled premium for server ${targetServerId} for ${durationDays} days (until ${serverSettings.exemptUntil.toISOString()})`);
+                    console.log(`✅ [Gumroad] Enabled/renewed premium for server ${targetServerId} (until ${serverSettings.exemptUntil.toISOString()})`);
                 }
             }
 

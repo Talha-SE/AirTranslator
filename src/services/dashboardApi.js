@@ -1453,7 +1453,7 @@ router.get('/premium/gumroad-subscription', async (req, res) => {
     const payment = await Payment.findOne({
       planName: 'Gumroad',
       discordUserId: userId,
-      status: 'active'
+      status: { $in: ['active', 'cancelled'] }
     }).sort({ updatedAt: -1 }).lean();
 
     if (!payment) {
@@ -1537,7 +1537,7 @@ router.post('/premium/gumroad-servers', async (req, res) => {
     const payment = await Payment.findOne({
       planName: 'Gumroad',
       discordUserId: userId,
-      status: 'active'
+      status: { $in: ['active', 'cancelled'] }
     }).sort({ updatedAt: -1 });
 
     if (!payment) {
