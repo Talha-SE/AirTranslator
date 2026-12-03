@@ -982,7 +982,7 @@ router.post('/servers/:serverId/voice-call-translation', async (req, res) => {
     if (!isPremium) {
       return res.status(403).json({
         error: isExpired
-          ? 'Voice Call Translation is paused because your server’s Premium subscription has expired. Please renew on Patreon.'
+          ? 'Voice Call Translation is paused because your server’s Premium subscription has expired. Please renew on Gumroad.'
           : 'Voice Call Translation is an exclusive Premium feature. Please upgrade your server to enable it.'
       });
     }
@@ -1434,6 +1434,190 @@ router.post('/vote/confirm', async (req, res) => {
   } catch (error) {
     console.error('Error confirming vote:', error);
     res.status(500).json({ error: 'Failed to confirm vote' });
+  }
+});
+
+// Get active Gumroad subscription & remaining server slots for the logged-in user
+router.get('/premium/gumroad-subscription', async (req, res) => {
+  try {
+    const sessionId = req.headers['x-session-id'];
+    const session = sessionId ? sessions.get(sessionId) : null;
+    if (!session || session.expiresAt < Date.now() || !session.user?.id) {
+      return res.status(401).json({ error: 'Not authenticated' });
+    }
+
+    const Payment = require('../models/Payment');
+    const Server = require('../models/Server');
+    const userId = String(session.user.id);
+
+    const payment = await Payment.findOne({
+      planName: 'Gumroad',
+      discordUserId: userId,
+      status: 'active'
+    }).sort({ updatedAt: -1 }).lean();
+
+    if (!payment) {
+      return res.json({ hasActiveSubscription: false, maxServers: 3, serverIds: [], remainingSlots: 0 });
+    }
+
+    const serverIds = [...new Set(
+      String(payment.discordServerId || '')
+        .split(/[\s,]+/)
+        .map(id => id.trim())
+        .filter(id => /^\d{17,20}$/.test(id))
+    )].slice(0, 3);
+
+    let sharedExpiresAt = null;
+    let sharedJoinedAt = payment.paymentDate || payment.createdAt || new Date();
+
+    if (serverIds.length > 0) {
+      const serverDocs = await Server.find({ serverId: { $in: serverIds } }).lean();
+      for (const doc of serverDocs) {
+        if (doc?.monetization?.exemptUntil) {
+          const ts = new Date(doc.monetization.exemptUntil).getTime();
+          if (!sharedExpiresAt || ts > new Date(sharedExpiresAt).getTime()) {
+            sharedExpiresAt = new Date(doc.monetization.exemptUntil);
+          }
+        }
+        if (doc?.monetization?.premiumJoinedAt) {
+          sharedJoinedAt = new Date(doc.monetization.premiumJoinedAt);
+        }
+      }
+    }
+
+    if (!sharedExpiresAt && payment.durationDays) {
+      sharedExpiresAt = new Date(new Date(sharedJoinedAt).getTime() + payment.durationDays * 24 * 60 * 60 * 1000);
+    }
+
+    const isStillValid = sharedExpiresAt ? sharedExpiresAt.getTime() > Date.now() : true;
+    if (!isStillValid) {
+      return res.json({ hasActiveSubscription: false, maxServers: 3, serverIds: [], remainingSlots: 0 });
+    }
+
+    res.json({
+      hasActiveSubscription: true,
+      paymentId: payment.paymentId,
+      planType: payment.planType,
+      durationDays: payment.durationDays,
+      maxServers: 3,
+      serverIds,
+      remainingSlots: Math.max(0, 3 - serverIds.length),
+      premiumJoinedAt: sharedJoinedAt,
+      expiresAt: sharedExpiresAt
+    });
+  } catch (error) {
+    console.error('[BOT API] Error fetching Gumroad subscription:', error);
+    res.status(500).json({ error: 'Failed to fetch Gumroad subscription' });
+  }
+});
+
+// Add additional servers (up to 3 total, no removal) to an active Gumroad subscription using the shared expiry date
+router.post('/premium/gumroad-servers', async (req, res) => {
+  try {
+    const sessionId = req.headers['x-session-id'];
+    const session = sessionId ? sessions.get(sessionId) : null;
+    if (!session || session.expiresAt < Date.now() || !session.user?.id) {
+      return res.status(401).json({ error: 'Not authenticated' });
+    }
+
+    const Payment = require('../models/Payment');
+    const Server = require('../models/Server');
+    const monetizationService = require('./monetizationService');
+    const userId = String(session.user.id);
+
+    const requestedIds = Array.isArray(req.body?.serverIds) ? req.body.serverIds : [];
+    const cleanRequested = [...new Set(
+      requestedIds.map(id => String(id || '').trim()).filter(id => /^\d{17,20}$/.test(id))
+    )];
+
+    if (cleanRequested.length === 0) {
+      return res.status(400).json({ error: 'Please select at least one valid server to add.' });
+    }
+
+    const payment = await Payment.findOne({
+      planName: 'Gumroad',
+      discordUserId: userId,
+      status: 'active'
+    }).sort({ updatedAt: -1 });
+
+    if (!payment) {
+      return res.status(404).json({ error: 'No active Gumroad subscription found for your account.' });
+    }
+
+    const existingIds = [...new Set(
+      String(payment.discordServerId || '')
+        .split(/[\s,]+/)
+        .map(id => id.trim())
+        .filter(id => /^\d{17,20}$/.test(id))
+    )].slice(0, 3);
+
+    const newIds = cleanRequested.filter(id => !existingIds.includes(id));
+    if (newIds.length === 0) {
+      return res.status(400).json({ error: 'Selected server(s) are already active on your subscription.' });
+    }
+
+    if (existingIds.length + newIds.length > 3) {
+      return res.status(400).json({
+        error: `Maximum 3 servers allowed. You currently have ${existingIds.length}/3 servers active.`
+      });
+    }
+
+    // Verify the user has Admin/Manage permission for every newly added server
+    const allowedGuildIds = new Set((session.guilds || []).map(g => String(g.id)));
+    const unauthorized = newIds.filter(id => !allowedGuildIds.has(id));
+    if (unauthorized.length > 0) {
+      return res.status(403).json({ error: 'You do not have Manage Server permissions for one or more selected servers.' });
+    }
+
+    // Resolve the shared expiry date from existing servers (never grant a fresh 30 days)
+    let sharedExpiresAt = null;
+    let sharedJoinedAt = payment.paymentDate || payment.createdAt || new Date();
+    if (existingIds.length > 0) {
+      const serverDocs = await Server.find({ serverId: { $in: existingIds } }).lean();
+      for (const doc of serverDocs) {
+        if (doc?.monetization?.exemptUntil) {
+          const ts = new Date(doc.monetization.exemptUntil).getTime();
+          if (!sharedExpiresAt || ts > new Date(sharedExpiresAt).getTime()) {
+            sharedExpiresAt = new Date(doc.monetization.exemptUntil);
+          }
+        }
+        if (doc?.monetization?.premiumJoinedAt) {
+          sharedJoinedAt = new Date(doc.monetization.premiumJoinedAt);
+        }
+      }
+    }
+    if (!sharedExpiresAt && payment.durationDays) {
+      sharedExpiresAt = new Date(new Date(sharedJoinedAt).getTime() + payment.durationDays * 24 * 60 * 60 * 1000);
+    }
+    if (!sharedExpiresAt || sharedExpiresAt.getTime() <= Date.now()) {
+      return res.status(400).json({ error: 'Your Gumroad subscription has expired. Please renew on Gumroad.' });
+    }
+
+    // Activate premium on the newly added servers with the exact shared deadline
+    for (const targetServerId of newIds) {
+      const serverSettings = await monetizationService.getServerSettings(targetServerId);
+      serverSettings.isExempt = true;
+      serverSettings.isRestricted = false;
+      serverSettings.premiumJoinedAt = sharedJoinedAt;
+      serverSettings.exemptUntil = sharedExpiresAt;
+      await monetizationService.updateServerSettings(targetServerId, serverSettings);
+      console.log(`✅ [Gumroad Slot] Added server ${targetServerId} for user ${userId} (shared expiry: ${sharedExpiresAt.toISOString()})`);
+    }
+
+    const updatedServerIds = [...existingIds, ...newIds].slice(0, 3);
+    payment.discordServerId = updatedServerIds.join(', ');
+    payment.discordServerName = updatedServerIds.join(', ');
+    await payment.save();
+
+    res.json({
+      success: true,
+      serverIds: updatedServerIds,
+      remainingSlots: Math.max(0, 3 - updatedServerIds.length),
+      expiresAt: sharedExpiresAt
+    });
+  } catch (error) {
+    console.error('[BOT API] Error adding Gumroad servers:', error);
+    res.status(500).json({ error: 'Failed to add servers to Gumroad subscription' });
   }
 });
 
