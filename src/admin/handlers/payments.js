@@ -1,4 +1,106 @@
 const Payment = require('../../models/Payment');
+const monetizationService = require('../../services/monetizationService');
+
+function extractGumroadField(data, candidates) {
+    if (!data || typeof data !== 'object') return '';
+    for (const key of candidates) {
+        if (data[key] !== undefined && data[key] !== null && String(data[key]).trim() !== '') {
+            return String(data[key]).trim();
+        }
+        const bracketKey = `custom_fields[${key}]`;
+        if (data[bracketKey] !== undefined && data[bracketKey] !== null && String(data[bracketKey]).trim() !== '') {
+            return String(data[bracketKey]).trim();
+        }
+        const urlParamKey = `url_params[${key}]`;
+        if (data[urlParamKey] !== undefined && data[urlParamKey] !== null && String(data[urlParamKey]).trim() !== '') {
+            return String(data[urlParamKey]).trim();
+        }
+    }
+    // Check nested url_params or custom_fields if parsed as object/JSON
+    for (const containerKey of ['custom_fields', 'url_params']) {
+        let container = data[containerKey];
+        if (typeof container === 'string') {
+            try { container = JSON.parse(container); } catch { container = null; }
+        }
+        if (container && typeof container === 'object') {
+            for (const key of candidates) {
+                if (container[key] !== undefined && container[key] !== null && String(container[key]).trim() !== '') {
+                    return String(container[key]).trim();
+                }
+            }
+        }
+    }
+    return '';
+}
+
+function resolveGumroadPlanDuration(data) {
+    const recurrence = String(data.recurrence || '').toLowerCase().trim();
+    const variantText = String(data.variants || data['variants[]'] || data.variant || '').toLowerCase();
+    const productText = String(data.product_name || '').toLowerCase();
+    const combined = `${recurrence} ${variantText} ${productText}`;
+
+    // Check explicit day counts like "60 days", "30 days", "90 days"
+    const dayMatch = combined.match(/(\d+)\s*[- ]?\s*day/);
+    if (dayMatch) {
+        const days = parseInt(dayMatch[1], 10);
+        if (Number.isFinite(days) && days > 0) {
+            let planType = 'Custom';
+            if (days >= 28 && days <= 32) planType = 'Monthly';
+            else if (days >= 85 && days <= 95) planType = 'Quarterly';
+            else if (days >= 175 && days <= 185) planType = 'Biannual';
+            else if (days >= 360) planType = 'Yearly';
+            return { durationDays: days + 1, planType };
+        }
+    }
+
+    if (combined.includes('2 year') || combined.includes('every 2 years') || combined.includes('biennial')) {
+        return { durationDays: 731, planType: 'Yearly' };
+    }
+    if (recurrence === 'yearly' || combined.includes('year') || combined.includes('annual')) {
+        return { durationDays: 366, planType: 'Yearly' };
+    }
+    if (recurrence === 'biannually' || combined.includes('6 month') || combined.includes('biannual')) {
+        return { durationDays: 181, planType: 'Biannual' };
+    }
+    if (recurrence === 'quarterly' || combined.includes('quarter') || combined.includes('3 month')) {
+        return { durationDays: 91, planType: 'Quarterly' };
+    }
+    if (combined.includes('2 month')) {
+        return { durationDays: 61, planType: 'Custom' };
+    }
+
+    return { durationDays: 31, planType: 'Monthly' };
+}
+
+async function notifyAdminForGumroadEvent(payment, eventLabel) {
+    try {
+        const client = global.discordClient;
+        const adminUserId = process.env.ADMIN_NOTIFY_USER_ID;
+        if (!client || !adminUserId) return;
+
+        const adminUser = await client.users.fetch(adminUserId);
+        if (!adminUser) return;
+
+        const embed = {
+            color: payment?.status === 'active' ? 0x10b981 : 0xef4444,
+            title: `💳 Gumroad ${eventLabel}`,
+            fields: [
+                { name: 'Discord User ID', value: payment?.discordUserId || 'N/A', inline: true },
+                { name: 'Discord Server ID', value: payment?.discordServerId || 'N/A', inline: true },
+                { name: 'Status', value: payment?.status || 'N/A', inline: true },
+                { name: 'Plan', value: `${payment?.planType || 'Monthly'} (${payment?.durationDays || 30}d)`, inline: true },
+                { name: 'Price', value: payment?.price || 'N/A', inline: true },
+                { name: 'Payment ID', value: payment?.paymentId || 'N/A', inline: true }
+            ],
+            timestamp: new Date().toISOString(),
+            footer: { text: 'Air Translator • Gumroad Automation' }
+        };
+
+        await adminUser.send({ embeds: [embed] }).catch(() => {});
+    } catch (error) {
+        console.warn('Failed to notify admin for Gumroad event:', error?.message || error);
+    }
+}
 
 async function notifyAdminForPatreonSubmission(payment) {
     try {
@@ -408,6 +510,187 @@ async function updatePaymentStatusFromBody(data, res) {
     }
 }
 
+/**
+ * Handle Gumroad Ping webhook events (sale, subscription_created, subscription_updated,
+ * subscription_cancelled, subscription_ended, refund, etc.) and automate server premium.
+ */
+async function handleGumroadWebhook(data, res) {
+    try {
+        const expectedSellerId = process.env.GUMROAD_SELLER_ID;
+        const expectedProductId = process.env.GUMROAD_PRODUCT_ID;
+
+        if (expectedSellerId && data.seller_id !== expectedSellerId) {
+            console.warn(`⚠️ [Gumroad Webhook] Rejected seller_id: "${data.seller_id || 'missing'}"`);
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ success: false, error: 'Invalid or missing seller_id' }));
+            return;
+        }
+
+        if (expectedProductId && data.product_id !== expectedProductId) {
+            console.warn(`⚠️ [Gumroad Webhook] Rejected product_id: "${data.product_id || 'missing'}"`);
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ success: false, error: 'Invalid or missing product_id' }));
+            return;
+        }
+
+        const subscriptionId = String(data.subscription_id || data.subscripion_id || '').trim();
+        const saleId = String(data.sale_id || '').trim();
+        const isTestPing = String(data.test || '').toLowerCase() === 'true';
+
+        if (isTestPing && !saleId) {
+            console.log('ℹ️ [Gumroad Webhook] Test ping verified.');
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ success: true, test: true }));
+            return;
+        }
+
+        if (!subscriptionId && !saleId) {
+            console.warn('⚠️ [Gumroad Webhook] Rejected payload missing both sale_id and subscription_id');
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ success: false, error: 'Missing sale_id or subscription_id' }));
+            return;
+        }
+
+        const discordUserId = extractGumroadField(data, [
+            'Discord User ID',
+            'discord_user_id',
+            'Discord ID',
+            'userId',
+            'user_id'
+        ]);
+        const serverIdCandidates = [
+            extractGumroadField(data, ['Discord Server ID 1', 'Discord Server ID', 'discord_server_id', 'Server ID', 'serverId', 'server_id', 'guildId']),
+            extractGumroadField(data, ['Discord Server ID 2 (Optional)', 'Discord Server ID 2', 'serverId2', 'server_id_2']),
+            extractGumroadField(data, ['Discord Server ID 3 (Optional)', 'Discord Server ID 3', 'serverId3', 'server_id_3'])
+        ];
+        // Flatten any comma/space-separated IDs and deduplicate valid Discord snowflake IDs (max 3)
+        const discordServerIds = [...new Set(
+            serverIdCandidates
+                .flatMap(val => String(val || '').split(/[\s,]+/))
+                .map(id => id.trim())
+                .filter(id => /^\d{17,20}$/.test(id))
+        )].slice(0, 3);
+        const discordServerId = discordServerIds.join(', ') || serverIdCandidates.find(Boolean) || '';
+
+        const resourceName = String(data.resource_name || 'sale').toLowerCase().trim();
+        const isRefunded = String(data.refunded || '').toLowerCase() === 'true';
+        const isDisputed = String(data.disputed || '').toLowerCase() === 'true';
+        const isEnded = resourceName === 'subscription_ended' || isRefunded || isDisputed;
+        const isCancelledPendingEnd = resourceName === 'subscription_cancelled';
+
+        const { durationDays, planType } = resolveGumroadPlanDuration(data);
+        const rawPriceCents = Number(data.price);
+        const formattedPrice = Number.isFinite(rawPriceCents) && rawPriceCents > 0
+            ? `$${(rawPriceCents / 100).toFixed(rawPriceCents % 100 === 0 ? 0 : 2)}`
+            : (data.formatted_total_price || '$5');
+
+        const paymentId = subscriptionId
+            ? `gumroad_sub_${subscriptionId}`
+            : `gumroad_sale_${saleId}`;
+
+        // Idempotency / anti-replay check: prevent duplicate pings for the same saleId from stacking days
+        const existingPayment = await Payment.findOne({ paymentId }).lean();
+        const alreadyProcessedSale = Boolean(
+            saleId &&
+            !isEnded &&
+            !isCancelledPendingEnd &&
+            existingPayment &&
+            (
+                existingPayment.gumroadSaleId === saleId ||
+                (Array.isArray(existingPayment.processedSaleIds) && existingPayment.processedSaleIds.includes(saleId))
+            ) &&
+            existingPayment.status === 'active'
+        );
+
+        if (alreadyProcessedSale) {
+            console.log(`ℹ️ [Gumroad Webhook] Duplicate ping ignored for sale_id=${saleId} (paymentId=${paymentId})`);
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ success: true, paymentId, deduplicated: true }));
+            return;
+        }
+
+        const status = isEnded ? 'expired' : (isCancelledPendingEnd ? 'cancelled' : 'active');
+        const notes = `Gumroad ${resourceName} | Email: ${data.email || 'N/A'} | UserID: ${discordUserId || 'N/A'} | ServerID: ${discordServerId || 'N/A'}`;
+
+        const updateQuery = {
+            $set: {
+                paymentId,
+                discordServerName: discordServerId || data.product_name || 'Unknown Server',
+                discordUsername: discordUserId || data.full_name || data.email || 'Unknown User',
+                discordUserId,
+                discordServerId,
+                gumroadSubscriptionId: subscriptionId,
+                gumroadSaleId: saleId,
+                durationDays,
+                planName: 'Gumroad',
+                planType,
+                price: formattedPrice,
+                isTrial: false,
+                status,
+                checkoutUrl: data.product_permalink ? `https://gumroad.com/l/${data.product_permalink}` : '',
+                notes
+            }
+        };
+        if (saleId && !isEnded && !isCancelledPendingEnd) {
+            updateQuery.$addToSet = { processedSaleIds: saleId };
+        }
+
+        const payment = await Payment.findOneAndUpdate(
+            { paymentId },
+            updateQuery,
+            { upsert: true, new: true, setDefaultsOnInsert: true }
+        );
+
+        // Automate server premium activation / expiration for up to 3 servers
+        if (discordServerIds.length > 0) {
+            for (const targetServerId of discordServerIds) {
+                const serverSettings = await monetizationService.getServerSettings(targetServerId);
+                if (isEnded) {
+                    serverSettings.isExempt = false;
+                    serverSettings.exemptUntil = null;
+                    serverSettings.isRestricted = true;
+                    await monetizationService.updateServerSettings(targetServerId, serverSettings);
+                    console.log(`⏰ [Gumroad] Revoked premium for server ${targetServerId} (${resourceName})`);
+                } else if (!isCancelledPendingEnd) {
+                    const baseTime = (serverSettings.exemptUntil && new Date(serverSettings.exemptUntil).getTime() > Date.now())
+                        ? new Date(serverSettings.exemptUntil).getTime()
+                        : Date.now();
+                    serverSettings.isExempt = true;
+                    serverSettings.isRestricted = false;
+                    serverSettings.premiumJoinedAt = serverSettings.premiumJoinedAt || new Date();
+                    serverSettings.exemptUntil = new Date(baseTime + durationDays * 24 * 60 * 60 * 1000);
+                    await monetizationService.updateServerSettings(targetServerId, serverSettings);
+                    console.log(`✅ [Gumroad] Enabled premium for server ${targetServerId} for ${durationDays} days (until ${serverSettings.exemptUntil.toISOString()})`);
+                }
+            }
+
+            // Notify user via Discord DM if User ID is available and subscription was activated/renewed
+            if (!isEnded && !isCancelledPendingEnd && discordUserId && /^\d{17,20}$/.test(discordUserId) && global.discordClient) {
+                global.discordClient.users.fetch(discordUserId).then((user) => {
+                    if (!user) return;
+                    const serverList = discordServerIds.map(id => `\`${id}\``).join(', ');
+                    user.send(
+                        `✅ **Air Translator Premium Activated!**\n` +
+                        `Your Gumroad subscription is active for server(s): ${serverList} (${planType}, ${durationDays} days).\n` +
+                        `Thank you for supporting Air Translator!`
+                    ).catch(() => {});
+                }).catch(() => {});
+            }
+        } else {
+            console.warn(`⚠️ [Gumroad] Missing or invalid Discord Server ID ("${discordServerId}"). Payment recorded for manual/user lookup.`);
+        }
+
+        notifyAdminForGumroadEvent(payment, resourceName);
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: true, paymentId, status }));
+    } catch (error) {
+        console.error('❌ [Gumroad Webhook] Error processing ping:', error);
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: error.message }));
+    }
+}
+
 module.exports = {
     getPayments,
     getPaymentStats,
@@ -416,5 +699,6 @@ module.exports = {
     deletePayment,
     createPaymentFromBody,
     updatePaymentStatusFromBody,
+    handleGumroadWebhook,
     parsePostData
 };

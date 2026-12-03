@@ -1060,8 +1060,8 @@ router.post('/servers/:serverId/voice-call-translation/start', async (req, res) 
       }
       return res.status(403).json({
         error: isExpired
-          ? 'Voice Call Translation is paused because this server’s Premium subscription has expired. Please renew at https://www.patreon.com/c/tsio/membership'
-          : 'Voice Call Translation requires an active Premium subscription. Please upgrade at https://www.patreon.com/c/tsio/membership'
+          ? `Voice Call Translation is paused because this server’s Premium subscription has expired. Please renew at ${process.env.GUMROAD_URL || 'https://brevios.gumroad.com/l/airtranslator'}`
+          : `Voice Call Translation requires an active Premium subscription. Please upgrade at ${process.env.GUMROAD_URL || 'https://brevios.gumroad.com/l/airtranslator'}`
       });
     }
 

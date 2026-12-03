@@ -17,12 +17,12 @@ const paymentSchema = new mongoose.Schema({
     planName: {
         type: String,
         required: true,
-        enum: ['Pro', 'Yearly Pass', 'Patreon']
+        enum: ['Pro', 'Yearly Pass', 'Patreon', 'Gumroad']
     },
     planType: {
         type: String,
         required: true,
-        enum: ['Monthly', 'Yearly']
+        enum: ['Monthly', 'Quarterly', 'Biannual', 'Yearly', 'Custom']
     },
     price: {
         type: String,
@@ -38,8 +38,32 @@ const paymentSchema = new mongoose.Schema({
     },
     status: {
         type: String,
-        enum: ['pending', 'patreon', 'completed', 'trial', 'active', 'cancelled', 'expired'],
+        enum: ['pending', 'patreon', 'gumroad', 'completed', 'trial', 'active', 'cancelled', 'expired'],
         default: 'completed'
+    },
+    discordUserId: {
+        type: String,
+        default: ''
+    },
+    discordServerId: {
+        type: String,
+        default: ''
+    },
+    gumroadSubscriptionId: {
+        type: String,
+        default: ''
+    },
+    gumroadSaleId: {
+        type: String,
+        default: ''
+    },
+    processedSaleIds: {
+        type: [String],
+        default: []
+    },
+    durationDays: {
+        type: Number,
+        default: null
     },
     paymentDate: {
         type: Date,

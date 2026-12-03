@@ -113,12 +113,12 @@ module.exports = {
                         ? `Voice Call Translation is an **exclusive Premium feature**.\n\n` +
                           `⚠️ **Access Paused**: Voice call translation is configured for this server, but this server is currently on the **Free tier** (or its Premium / Extended subscription has expired).\n\n` +
                           `✨ **Upgrade to Premium** to unlock unlimited, real-time voice call translation across all Gemini Live AI models:\n` +
-                          `• [Upgrade to Premium on Patreon](https://www.patreon.com/c/tsio/membership)\n` +
-                          `• Instant activation upon upgrade`
+                          `• [Upgrade to Premium on Gumroad](${process.env.GUMROAD_URL || 'https://brevios.gumroad.com/l/airtranslator'}?wanted=true)\n` +
+                          `• Instant automated activation upon upgrade`
                         : `Voice Call Translation is an **exclusive Premium feature**.\n\n` +
                           `Translate live voice calls in real-time with Google Gemini Live audio-to-audio AI.\n\n` +
                           `✨ **Upgrade to Premium** to unlock access:\n` +
-                          `• [Upgrade to Premium on Patreon](https://www.patreon.com/c/tsio/membership)\n` +
+                          `• [Upgrade to Premium on Gumroad](${process.env.GUMROAD_URL || 'https://brevios.gumroad.com/l/airtranslator'}?wanted=true)\n` +
                           `• Unlimited voice translation & all Gemini Live models included`
                 )
                 .setFooter({ text: 'Air Translator • Premium Required' })

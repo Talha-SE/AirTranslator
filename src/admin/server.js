@@ -279,6 +279,21 @@ const server = http.createServer(async (req, res) => {
             return;
         }
         
+        // Gumroad Ping webhook endpoint (public, no auth required)
+        if (pathname === '/webhook/gumroad' && req.method === 'POST') {
+            console.log('💳 Gumroad webhook received');
+            try {
+                const body = await parsePostData(req);
+                await paymentsHandler.handleGumroadWebhook(body, res);
+                return;
+            } catch (error) {
+                console.error('Error processing Gumroad webhook:', error);
+                res.writeHead(500, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: 'Internal server error' }));
+            }
+            return;
+        }
+
         // Payment webhook endpoint (public, no auth required)
         if (pathname === '/webhook/payment' && req.method === 'POST') {
             console.log(' Payment webhook received');

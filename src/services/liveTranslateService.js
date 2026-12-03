@@ -1344,7 +1344,7 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
               .setTitle('👑 Voice Translation Stopped: Premium Required')
               .setDescription(
                 'Live Translate has been stopped because this server is no longer on an active Premium plan.\n\n' +
-                'To continue using real-time voice translation, please renew your Premium subscription at [Patreon](https://www.patreon.com/c/tsio/membership).'
+                `To continue using real-time voice translation, please renew your Premium subscription on [Gumroad](${process.env.GUMROAD_URL || 'https://brevios.gumroad.com/l/airtranslator'}).`
               )
               .setTimestamp();
             try { await channel.send({ embeds: [expiredEmbed] }); } catch (e) { /* ignore */ }

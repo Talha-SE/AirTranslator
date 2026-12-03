@@ -653,7 +653,7 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
               .setTitle('👑 Voice Translation Stopped: Premium Required')
               .setDescription(
                 'Voice Call Translation has been stopped because this server is no longer on an active Premium plan.\n\n' +
-                'To continue using real-time voice translation, please renew your Premium subscription at [Patreon](https://www.patreon.com/c/tsio/membership).'
+                `To continue using real-time voice translation, please renew your Premium subscription on [Gumroad](${process.env.GUMROAD_URL || 'https://brevios.gumroad.com/l/airtranslator'}).`
               )
               .setTimestamp();
             try { await channel.send({ embeds: [expiredEmbed] }); } catch (e) { /* ignore */ }
@@ -740,7 +740,7 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
             .setDescription(
               `Voice Call Translation has been **automatically stopped**.\n\n` +
               `You've used all **${FREE_DAILY_LIMIT_MINUTES} free minutes** for today.\n` +
-              'Come back tomorrow or [go premium](https://www.patreon.com/c/tsio/membership) for unlimited access.'
+              `Come back tomorrow or [go premium](${process.env.GUMROAD_URL || 'https://brevios.gumroad.com/l/airtranslator'}) for unlimited access.`
             )
             .setTimestamp();
           try {
@@ -1827,7 +1827,7 @@ async function sendFreeUsageWarning(guildId, client, minutesRemaining) {
       .setDescription(
         `Only **${minutesRemaining} minute(s)** of free Voice Call Translation remaining today.\n` +
         'The bot will auto-stop when the limit is reached.\n\n' +
-        '[Go Premium](https://www.patreon.com/c/tsio/membership) for unlimited access.'
+        `[Go Premium](${process.env.GUMROAD_URL || 'https://brevios.gumroad.com/l/airtranslator'}) for unlimited access.`
       )
       .setTimestamp();
 
