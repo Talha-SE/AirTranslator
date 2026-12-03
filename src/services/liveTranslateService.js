@@ -1235,7 +1235,7 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
       return {
         success: false,
         error: isExpired
-          ? 'Voice Call Translation is paused because this server’s Premium subscription has expired. Please renew on Patreon.'
+          ? 'Voice Call Translation is paused because this server’s Premium subscription has expired. Please renew on Gumroad.'
           : 'Voice Call Translation is an exclusive Premium feature. Please upgrade your server to use this feature.'
       };
     }

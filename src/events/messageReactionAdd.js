@@ -41,7 +41,7 @@ function buildTrackedPricingUrl({ serverId, serverName, userId, username, source
         username: String(username || ''),
         clickId: `clk_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
     });
-    return `${websiteBaseUrl}/pricing?${params.toString()}`;
+    return `${websiteBaseUrl}/dashboard/premium?${params.toString()}`;
 }
 
 // Helper function to translate premium payment message into server languages
