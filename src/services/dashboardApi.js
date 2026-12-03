@@ -1449,10 +1449,15 @@ router.get('/premium/gumroad-subscription', async (req, res) => {
     const Payment = require('../models/Payment');
     const Server = require('../models/Server');
     const userId = String(session.user.id);
+    const requestedServerId = String(req.query.serverId || '').trim();
+    const validServerId = /^\d{17,20}$/.test(requestedServerId) ? requestedServerId : '';
 
     const payment = await Payment.findOne({
       planName: 'Gumroad',
-      discordUserId: userId,
+      $or: [
+        { discordUserId: userId },
+        ...(validServerId ? [{ discordServerId: { $regex: `(^|[\\s,])${validServerId}([\\s,]|$)` } }] : [])
+      ],
       status: { $in: ['active', 'cancelled'] }
     }).sort({ updatedAt: -1 }).lean();
 
@@ -1497,7 +1502,10 @@ router.get('/premium/gumroad-subscription', async (req, res) => {
     res.json({
       hasActiveSubscription: true,
       paymentId: payment.paymentId,
+      planName: payment.planName,
       planType: payment.planType,
+      price: payment.price,
+      status: payment.status,
       durationDays: payment.durationDays,
       maxServers: 3,
       serverIds,
