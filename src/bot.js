@@ -622,8 +622,8 @@ client.on('messageReactionAdd', (reaction, user) => {
     messageReactionAdd(client, reaction, user);
 });
 
-client.on('guildDelete', (guild) => {
-    guildDelete(guild);
+client.on('guildDelete', async (guild) => {
+    await guildDelete(guild);
     // Update server list when bot leaves a server
     analyticsService.updateServerList(client);
 });
