@@ -249,27 +249,28 @@ async function getPayments(req, res) {
  */
 async function getPaymentStats(req, res) {
     try {
+        const confirmedStatuses = ['completed', 'active', 'cancelled', 'expired'];
         const [
             totalPayments,
             activeSubscriptions,
-            activeTrials,
-            monthlyRevenue,
-            yearlyRevenue,
+            cancelledOrExpired,
+            paidRecords,
             recentPayments
         ] = await Promise.all([
-            Payment.countDocuments({ status: { $in: ['completed', 'active', 'trial', 'pending', 'patreon'] } }),
-            Payment.countDocuments({ status: 'active', planType: 'Monthly' }),
-            Payment.countDocuments({ status: 'trial', isTrial: true }),
-            Payment.countDocuments({ planType: 'Monthly', status: { $in: ['completed', 'active'] } }),
-            Payment.countDocuments({ planType: 'Yearly', status: { $in: ['completed', 'active'] } }),
-            Payment.find({ status: { $in: ['completed', 'active', 'trial', 'pending', 'patreon'] } })
-                .sort({ paymentDate: -1 })
+            Payment.countDocuments({ status: { $in: confirmedStatuses } }),
+            Payment.countDocuments({ status: 'active' }),
+            Payment.countDocuments({ status: { $in: ['cancelled', 'expired'] } }),
+            Payment.find({ status: { $in: ['completed', 'active', 'cancelled'] } }).select('price planType').lean(),
+            Payment.find({ status: { $in: confirmedStatuses } })
+                .sort({ updatedAt: -1, paymentDate: -1 })
                 .limit(10)
                 .lean()
         ]);
 
-        // Calculate estimated monthly revenue
-        const estimatedRevenue = (monthlyRevenue * 5) + (yearlyRevenue * 50);
+        const totalRevenue = paidRecords.reduce((sum, p) => {
+            const num = parseFloat(String(p.price || '').replace(/[^0-9.]/g, ''));
+            return sum + (Number.isFinite(num) ? num : 0);
+        }, 0);
 
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
@@ -277,10 +278,8 @@ async function getPaymentStats(req, res) {
             stats: {
                 totalPayments,
                 activeSubscriptions,
-                activeTrials,
-                monthlyPlans: monthlyRevenue,
-                yearlyPlans: yearlyRevenue,
-                estimatedMonthlyRevenue: estimatedRevenue,
+                cancelledOrExpired,
+                estimatedMonthlyRevenue: totalRevenue,
                 recentPayments
             }
         }));

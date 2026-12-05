@@ -1799,31 +1799,33 @@ async function generateFeedbackTab() {
 async function generatePaymentsTab() {
     const Payment = require('../../models/Payment');
     
-    // Fetch payment statistics
+    // Fetch confirmed Gumroad & completed payment statistics (exclude abandoned pending/patreon intents)
+    const confirmedStatuses = ['completed', 'active', 'cancelled', 'expired'];
     const [
         totalPayments,
         activeSubscriptions,
-        activeTrials,
-        monthlyPlans,
-        yearlyPlans,
+        cancelledOrExpired,
+        paidRecordsForRevenue,
         recentPayments
     ] = await Promise.all([
-        Payment.countDocuments({ status: { $in: ['completed', 'active', 'trial', 'pending', 'patreon'] } }),
-        Payment.countDocuments({ status: 'active', planType: 'Monthly' }),
-        Payment.countDocuments({ status: 'trial', isTrial: true }),
-        Payment.countDocuments({ planType: 'Monthly', status: { $in: ['completed', 'active'] } }),
-        Payment.countDocuments({ planType: 'Yearly', status: { $in: ['completed', 'active'] } }),
-        Payment.find({ status: { $in: ['completed', 'active', 'trial', 'pending', 'patreon'] } })
-            .sort({ paymentDate: -1 })
+        Payment.countDocuments({ status: { $in: confirmedStatuses } }),
+        Payment.countDocuments({ status: 'active' }),
+        Payment.countDocuments({ status: { $in: ['cancelled', 'expired'] } }),
+        Payment.find({ status: { $in: ['completed', 'active', 'cancelled'] } }).select('price planType').lean(),
+        Payment.find({ status: { $in: confirmedStatuses } })
+            .sort({ updatedAt: -1, paymentDate: -1 })
             .limit(50)
             .lean()
     ]);
 
-    const estimatedRevenue = (monthlyPlans * 5) + (yearlyPlans * 50);
+    const totalRevenue = paidRecordsForRevenue.reduce((sum, p) => {
+        const num = parseFloat(String(p.price || '').replace(/[^0-9.]/g, ''));
+        return sum + (Number.isFinite(num) ? num : 0);
+    }, 0);
 
     // Format payment rows
     const paymentRows = recentPayments.map(payment => {
-        const date = new Date(payment.paymentDate);
+        const date = new Date(payment.updatedAt || payment.paymentDate);
         const formattedDate = date.toLocaleString('en-US', { 
             month: 'short', 
             day: 'numeric', 
@@ -1835,32 +1837,39 @@ async function generatePaymentsTab() {
         const statusBadgeClass = {
             'completed': 'success',
             'active': 'success',
-            'trial': 'info',
-            'pending': 'warning',
-            'patreon': 'primary',
-            'cancelled': 'danger',
-            'expired': 'secondary'
+            'cancelled': 'warning',
+            'expired': 'danger'
         }[payment.status] || 'secondary';
 
-        const trialBadge = payment.isTrial ? 
-            `<span class="badge badge-info" style="margin-left: 8px;">Trial</span>` : '';
+        const statusLabel = {
+            'active': 'Active',
+            'completed': 'Completed',
+            'cancelled': 'Cancelled',
+            'expired': 'Expired'
+        }[payment.status] || payment.status;
+
+        const displayPlan = payment.tierName || payment.planName || 'Gumroad';
+        const displayUser = payment.discordUserId || payment.discordUsername || 'Unknown User';
+        const displayServers = payment.discordServerId || payment.discordServerName || 'N/A';
 
         return `
             <tr>
                 <td>
                     <div style="display: flex; flex-direction: column; gap: 4px;">
-                        <span style="font-weight: 600; color: var(--text-primary);">${payment.discordUsername}</span>
-                        <span style="font-size: 12px; color: var(--text-tertiary);">${payment.discordServerName}</span>
+                        <span style="font-weight: 600; color: var(--text-primary);">${displayUser}</span>
+                        <span style="font-size: 12px; color: var(--text-tertiary);">Servers: ${displayServers}</span>
                     </div>
                 </td>
                 <td>
-                    <span class="badge badge-${payment.planType === 'Monthly' ? 'primary' : 'warning'}">
-                        ${payment.planName}
-                    </span>
-                    ${trialBadge}
+                    <div style="display: flex; flex-direction: column; gap: 4px;">
+                        <span class="badge badge-${payment.planName === 'Gumroad' ? 'info' : 'primary'}">
+                            ${displayPlan}
+                        </span>
+                        <span style="font-size: 11px; color: var(--text-tertiary);">${payment.planType}${payment.durationDays ? ` (${payment.durationDays}d)` : ''}</span>
+                    </div>
                 </td>
                 <td><strong>${payment.price}</strong></td>
-                <td><span class="badge badge-${statusBadgeClass}">${payment.status}</span></td>
+                <td><span class="badge badge-${statusBadgeClass}">${statusLabel}</span></td>
                 <td style="color: var(--text-secondary);">${formattedDate}</td>
                 <td>
                     <div style="display: flex; gap: 8px;">
@@ -1886,8 +1895,8 @@ async function generatePaymentsTab() {
         <!-- Welcome Section -->
         <div class="welcome-section">
             <div class="welcome-text">
-                <h2>Payment Tracking</h2>
-                <p>Monitor subscriptions, trials, and revenue from your users.</p>
+                <h2>Payment Tracking (Gumroad)</h2>
+                <p>Monitor verified Gumroad subscriptions, active plans, renewals, and revenue.</p>
             </div>
             <div class="welcome-actions">
                 <button class="btn btn-outline btn-sm" onclick="window.location.reload()">
@@ -1911,10 +1920,10 @@ async function generatePaymentsTab() {
                     </svg>
                 </div>
                 <div class="stat-content">
-                    <div class="stat-label">Total Payments</div>
+                    <div class="stat-label">Confirmed Purchases</div>
                     <div class="stat-value">${totalPayments.toLocaleString()}</div>
                     <div class="stat-footer">
-                        <span class="trend positive">All time</span>
+                        <span class="trend positive">Verified Gumroad &amp; paid</span>
                     </div>
                 </div>
             </div>
@@ -1926,10 +1935,10 @@ async function generatePaymentsTab() {
                     </svg>
                 </div>
                 <div class="stat-content">
-                    <div class="stat-label">Est. Monthly Revenue</div>
-                    <div class="stat-value">$${estimatedRevenue.toLocaleString()}</div>
+                    <div class="stat-label">Confirmed Revenue</div>
+                    <div class="stat-value">$${totalRevenue.toLocaleString()}</div>
                     <div class="stat-footer">
-                        <span class="trend neutral">${monthlyPlans} monthly + ${yearlyPlans} yearly</span>
+                        <span class="trend neutral">Actual verified total</span>
                     </div>
                 </div>
             </div>
@@ -1947,7 +1956,7 @@ async function generatePaymentsTab() {
                     <div class="stat-label">Active Subscriptions</div>
                     <div class="stat-value">${activeSubscriptions.toLocaleString()}</div>
                     <div class="stat-footer">
-                        <span class="trend positive">Monthly plans</span>
+                        <span class="trend positive">All billing cycles</span>
                     </div>
                 </div>
             </div>
@@ -1959,10 +1968,10 @@ async function generatePaymentsTab() {
                     </svg>
                 </div>
                 <div class="stat-content">
-                    <div class="stat-label">Active Trials</div>
-                    <div class="stat-value">${activeTrials.toLocaleString()}</div>
+                    <div class="stat-label">Cancelled / Expired</div>
+                    <div class="stat-value">${cancelledOrExpired.toLocaleString()}</div>
                     <div class="stat-footer">
-                        <span class="trend neutral">7-day trials</span>
+                        <span class="trend neutral">Ended or pending end</span>
                     </div>
                 </div>
             </div>
@@ -1972,22 +1981,24 @@ async function generatePaymentsTab() {
         <div class="card" style="margin-top: 24px; padding: 20px;">
             <div style="display: flex; gap: 16px; flex-wrap: wrap; align-items: center;">
                 <div style="flex: 1; min-width: 200px;">
-                    <input type="text" id="searchPayments" placeholder="Search username or server..." 
+                    <input type="text" id="searchPayments" placeholder="Search user ID or server ID..." 
                         class="form-input" style="width: 100%;"
                         onkeyup="filterPayments()">
                 </div>
                 <select id="filterStatus" class="form-select" onchange="filterPayments()">
                     <option value="">All Statuses</option>
-                    <option value="completed">Completed</option>
                     <option value="active">Active</option>
-                    <option value="trial">Trial</option>
+                    <option value="completed">Completed</option>
                     <option value="cancelled">Cancelled</option>
                     <option value="expired">Expired</option>
                 </select>
                 <select id="filterPlan" class="form-select" onchange="filterPayments()">
                     <option value="">All Plans</option>
                     <option value="Monthly">Monthly</option>
+                    <option value="Quarterly">Quarterly</option>
+                    <option value="Biannual">Biannual</option>
                     <option value="Yearly">Yearly</option>
+                    <option value="Custom">Custom</option>
                 </select>
             </div>
         </div>
