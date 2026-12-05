@@ -72,6 +72,16 @@ function resolveGumroadPlanDuration(data) {
     return { durationDays: 31, planType: 'Monthly' };
 }
 
+function resolveGumroadTierName(data, rawPriceCents) {
+    const variantText = String(data.variants || data['variants[]'] || data.variant || '').toLowerCase();
+    if (variantText.includes('starter')) return 'Starter Plan – 3 Servers';
+    if (variantText.includes('lite')) return 'Lite Plan – 3 Servers';
+    if ([700, 2000, 4000, 8000, 15000].includes(rawPriceCents)) {
+        return 'Starter Plan – 3 Servers';
+    }
+    return 'Lite Plan – 3 Servers';
+}
+
 async function notifyAdminForGumroadEvent(payment, eventLabel) {
     try {
         const client = global.discordClient;
@@ -579,6 +589,7 @@ async function handleGumroadWebhook(data, res) {
 
         const { durationDays, planType } = resolveGumroadPlanDuration(data);
         const rawPriceCents = Number(data.price);
+        const tierName = resolveGumroadTierName(data, rawPriceCents);
         const formattedPrice = Number.isFinite(rawPriceCents) && rawPriceCents > 0
             ? `$${(rawPriceCents / 100).toFixed(rawPriceCents % 100 === 0 ? 0 : 2)}`
             : (data.formatted_total_price || '$5');
@@ -632,6 +643,7 @@ async function handleGumroadWebhook(data, res) {
                 gumroadSaleId: saleId,
                 durationDays,
                 planName: 'Gumroad',
+                tierName,
                 planType,
                 price: formattedPrice,
                 isTrial: false,
@@ -655,6 +667,11 @@ async function handleGumroadWebhook(data, res) {
             const ONE_DAY_MS = 24 * 60 * 60 * 1000;
             for (const targetServerId of discordServerIds) {
                 const serverSettings = await monetizationService.getServerSettings(targetServerId);
+                // Never let Gumroad automation modify/revoke servers tagged as 'manual' by an admin
+                if (serverSettings.premiumSource === 'manual') {
+                    console.log(`⏭️ [Gumroad] Skipping server ${targetServerId} (tagged manual)`);
+                    continue;
+                }
                 if (isEnded) {
                     if (isRefunded || isDisputed) {
                         // Immediate revocation for refunds or disputes
@@ -688,6 +705,8 @@ async function handleGumroadWebhook(data, res) {
                         : Date.now() + durationDays * ONE_DAY_MS;
                     serverSettings.isExempt = true;
                     serverSettings.isRestricted = false;
+                    serverSettings.premiumSource = 'gumroad';
+                    serverSettings.premiumPlanName = tierName;
                     serverSettings.premiumJoinedAt = serverSettings.premiumJoinedAt || new Date();
                     serverSettings.exemptUntil = new Date(newExpiryMs);
                     await monetizationService.updateServerSettings(targetServerId, serverSettings);

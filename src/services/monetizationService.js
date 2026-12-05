@@ -79,6 +79,23 @@ class MonetizationService {
                 };
             }
             this.settingsLoaded = true;
+            // Backfill legacy/existing exempt servers without a premiumSource as 'manual'
+            try {
+                const Server = require('../models/Server');
+                await Server.updateMany(
+                    {
+                        'monetization.isExempt': true,
+                        $or: [
+                            { 'monetization.premiumSource': null },
+                            { 'monetization.premiumSource': { $exists: false } },
+                            { 'monetization.premiumSource': '' }
+                        ]
+                    },
+                    { $set: { 'monetization.premiumSource': 'manual' } }
+                );
+            } catch (backfillErr) {
+                console.warn('Could not backfill legacy premiumSource tags:', backfillErr?.message || backfillErr);
+            }
         } catch (error) {
             console.error('Error getting monetization settings:', error);
             // Don't set settingsLoaded to true on error, allow retry
@@ -227,6 +244,8 @@ class MonetizationService {
                 isExempt: serverSettings.isExempt,
                 exemptUntil: serverSettings.exemptUntil || null,
                 premiumJoinedAt,
+                premiumSource: serverSettings.premiumSource || (serverSettings.isExempt ? 'manual' : null),
+                premiumPlanName: serverSettings.premiumPlanName || '',
                 nextRenewalDate,
                 canTranslate: await this.canTranslate(serverId),
                 freeTranslationLimit: serverSettings.customLimit || this.globalSettings.defaultFreeTranslationLimit,
@@ -282,10 +301,14 @@ class MonetizationService {
     /**
      * Add server to exempt list
      */
-    async addExemptServer(serverId, durationDays = null) {
+    async addExemptServer(serverId, durationDays = null, source = 'manual', planName = '') {
         const serverSettings = await this.getServerSettings(serverId);
         serverSettings.isExempt = true;
         serverSettings.isRestricted = false;
+        serverSettings.premiumSource = source || 'manual';
+        if (planName) {
+            serverSettings.premiumPlanName = planName;
+        }
         if (durationDays && Number.isFinite(durationDays) && durationDays > 0) {
             const ms = Math.floor(durationDays * 24 * 60 * 60 * 1000);
             serverSettings.exemptUntil = new Date(Date.now() + ms);
@@ -296,12 +319,25 @@ class MonetizationService {
     }
 
     /**
+     * Update a server's premium source tag ('manual' | 'gumroad')
+     */
+    async setPremiumSource(serverId, source) {
+        const normalized = source === 'gumroad' ? 'gumroad' : 'manual';
+        const serverSettings = await this.getServerSettings(serverId);
+        serverSettings.premiumSource = normalized;
+        await this.updateServerSettings(serverId, serverSettings);
+        return normalized;
+    }
+
+    /**
      * Remove server from exempt list and revert to restricted status
      */
     async removeExemptServer(serverId) {
         const serverSettings = await this.getServerSettings(serverId);
         serverSettings.isExempt = false;
         serverSettings.exemptUntil = null; // Clear any expiry date
+        serverSettings.premiumSource = null;
+        serverSettings.premiumPlanName = '';
         serverSettings.isRestricted = true; // Revert to restricted status
         await this.updateServerSettings(serverId, serverSettings);
     }
@@ -400,6 +436,8 @@ class MonetizationService {
                         lastReset: sMon.lastReset,
                         exemptUntil: sMon.exemptUntil || null,
                         premiumJoinedAt,
+                        premiumSource: sMon.premiumSource || (sMon.isExempt ? 'manual' : null),
+                        premiumPlanName: sMon.premiumPlanName || '',
                         nextRenewalDate,
                         memberCount: undefined
                     };

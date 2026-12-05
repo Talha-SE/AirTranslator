@@ -514,6 +514,11 @@ const server = http.createServer(async (req, res) => {
             await monetizationHandler.setPremiumJoinDate(req, res);
             return;
         }
+
+        if (pathname === '/admin/monetization/premium/source' && req.method === 'POST') {
+            await monetizationHandler.setPremiumSource(req, res);
+            return;
+        }
         
         if (pathname === '/admin/monetization/premium/approve' && req.method === 'POST') {
             await monetizationHandler.approvePremiumRequest(req, res, sessionToken, auth.getSession);

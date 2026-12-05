@@ -1420,6 +1420,30 @@ async function addExemptServer(serverId) {
     }
 }
 
+// Toggle premium source tag ('manual' <-> 'gumroad')
+async function togglePremiumSource(serverId, nextSource) {
+    if (!confirm(`Switch this server's premium tag to "${nextSource.toUpperCase()}"?`)) return;
+
+    try {
+        const res = await fetch('/admin/monetization/premium/source', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'include',
+            body: JSON.stringify({ serverId, premiumSource: nextSource })
+        });
+        const data = await res.json();
+        if (data.success) {
+            showNotification(`Updated tag to ${nextSource.toUpperCase()}`, 'success');
+            setTimeout(() => window.location.reload(), 600);
+        } else {
+            showNotification('Failed: ' + (data.message || 'Unknown error'), 'error');
+        }
+    } catch (error) {
+        console.error('Error toggling premium source:', error);
+        showNotification('Error updating premium tag', 'error');
+    }
+}
+
 // Remove exempt server
 async function removeExemptServer(serverId) {
     if (!confirm('Remove this server from exempt list?')) return;

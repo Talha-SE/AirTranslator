@@ -1604,6 +1604,7 @@ async function generateMonetizationContent(client) {
                                     <th>Members</th>
                                     <th>Translations</th>
                                     <th>Status</th>
+                                    <th>Source</th>
                                     <th>Exemption</th>
                                     <th>Actions</th>
                                 </tr>
@@ -1621,6 +1622,16 @@ async function generateMonetizationContent(client) {
                                             <span class="status-badge ${getServerStatusClass(server)}">
                                                 ${getServerStatusText(server)}
                                             </span>
+                                        </td>
+                                        <td>
+                                            ${(() => {
+                                                if (!server.isExempt) return '<span class="status-badge">—</span>';
+                                                const src = server.premiumSource === 'gumroad' ? 'gumroad' : 'manual';
+                                                const nextSrc = src === 'gumroad' ? 'manual' : 'gumroad';
+                                                const label = src === 'gumroad' ? 'Gumroad' : 'Manual';
+                                                const bg = src === 'gumroad' ? 'background:#6366f1;color:#fff;' : 'background:#f59e0b;color:#fff;';
+                                                return `<button type="button" class="status-badge" style="${bg}border:none;cursor:pointer;" title="Click to switch tag to ${nextSrc}" onclick="togglePremiumSource('${server.id}', '${nextSrc}')">${label}</button>`;
+                                            })()}
                                         </td>
                                         <td>
                                             ${(() => {
@@ -4354,6 +4365,25 @@ async function generateDashboard(analytics, client) {
         }
     }
     
+    async function togglePremiumSource(serverId, nextSource) {
+        if (!confirm(`Switch this server's premium tag to "${nextSource.toUpperCase()}"?`)) return;
+        try {
+            const response = await fetch('/admin/monetization/premium/source', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ serverId, premiumSource: nextSource })
+            });
+            if (response.ok) {
+                showNotification(`Updated tag to ${nextSource.toUpperCase()}`, 'success');
+                setTimeout(() => location.reload(), 600);
+            } else {
+                showNotification('Failed to update premium tag', 'error');
+            }
+        } catch (error) {
+            showNotification('Error: ' + error.message, 'error');
+        }
+    }
+
     async function removeExemptServer(serverId) {
         try {
             const response = await fetch('/admin/monetization/exempt/remove', {

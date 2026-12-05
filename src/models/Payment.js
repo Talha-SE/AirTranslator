@@ -19,6 +19,10 @@ const paymentSchema = new mongoose.Schema({
         required: true,
         enum: ['Pro', 'Yearly Pass', 'Patreon', 'Gumroad']
     },
+    tierName: {
+        type: String,
+        default: ''
+    },
     planType: {
         type: String,
         required: true,

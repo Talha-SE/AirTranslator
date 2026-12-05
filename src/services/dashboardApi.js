@@ -1503,6 +1503,7 @@ router.get('/premium/gumroad-subscription', async (req, res) => {
       hasActiveSubscription: true,
       paymentId: payment.paymentId,
       planName: payment.planName,
+      tierName: payment.tierName || (['$7', '$20', '$40', '$80', '$150'].includes(payment.price) ? 'Starter Plan – 3 Servers' : 'Lite Plan – 3 Servers'),
       planType: payment.planType,
       price: payment.price,
       status: payment.status,
@@ -1606,6 +1607,8 @@ router.post('/premium/gumroad-servers', async (req, res) => {
       const serverSettings = await monetizationService.getServerSettings(targetServerId);
       serverSettings.isExempt = true;
       serverSettings.isRestricted = false;
+      serverSettings.premiumSource = 'gumroad';
+      serverSettings.premiumPlanName = payment.tierName || (['$7', '$20', '$40', '$80', '$150'].includes(payment.price) ? 'Starter Plan – 3 Servers' : 'Lite Plan – 3 Servers');
       serverSettings.premiumJoinedAt = sharedJoinedAt;
       serverSettings.exemptUntil = sharedExpiresAt;
       await monetizationService.updateServerSettings(targetServerId, serverSettings);

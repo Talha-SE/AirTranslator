@@ -109,6 +109,15 @@ const serverSchema = new mongoose.Schema({
             type: Date,
             default: null
         },
+        premiumSource: {
+            type: String,
+            enum: ['manual', 'gumroad', 'vote', null],
+            default: null
+        },
+        premiumPlanName: {
+            type: String,
+            default: ''
+        },
         lastReset: {
             type: Date,
             default: Date.now

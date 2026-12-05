@@ -1199,6 +1199,7 @@ async function generateMonetizationTab() {
                                 <th>Members</th>
                                 <th>Translations</th>
                                 <th>Status</th>
+                                <th>Source</th>
                                 <th>Exemption</th>
                                 <th>Premium Joined</th>
                                 <th>Next Renewal</th>
@@ -1213,6 +1214,16 @@ async function generateMonetizationTab() {
                                     <td>${server.memberCount || 'N/A'}</td>
                                     <td><span class="${server.translationCount >= server.freeTranslationLimit ? 'text-danger' : ''}">${server.translationCount} / ${server.freeTranslationLimit}</span></td>
                                     <td><span class="badge badge-${getServerStatusClass(server)}">${getServerStatusText(server)}</span></td>
+                                    <td>
+                                        ${(() => {
+                                            if (!server.isExempt) return '<span class="badge badge-secondary">-</span>';
+                                            const src = server.premiumSource === 'gumroad' ? 'gumroad' : 'manual';
+                                            const nextSrc = src === 'gumroad' ? 'manual' : 'gumroad';
+                                            const label = src === 'gumroad' ? 'Gumroad' : 'Manual';
+                                            const badgeCls = src === 'gumroad' ? 'badge-info' : 'badge-warning';
+                                            return `<button type="button" class="badge ${badgeCls}" style="border:none;cursor:pointer;" title="Click to switch tag to ${nextSrc}" onclick="togglePremiumSource('${server.id}', '${nextSrc}')">${label}</button>`;
+                                        })()}
+                                    </td>
                                     <td>
                                         ${(() => {
                                             if (server.isExempt) {

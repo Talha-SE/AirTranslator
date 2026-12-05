@@ -655,6 +655,28 @@ async function bulkResetCounts(req, res) {
     }
 }
 
+/**
+ * Update a server's premium source tag ('manual' | 'gumroad')
+ */
+async function setPremiumSource(req, res) {
+    try {
+        const postData = await parsePostData(req);
+        const data = typeof postData === 'string' ? JSON.parse(postData) : postData;
+        if (!data?.serverId) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ success: false, message: 'serverId is required' }));
+            return;
+        }
+        const source = await monetizationService.setPremiumSource(data.serverId, data.premiumSource);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: true, premiumSource: source }));
+    } catch (error) {
+        console.error('Error setting premium source:', error);
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, message: error.message }));
+    }
+}
+
 module.exports = {
     updateSettings,
     addExemptServer,
@@ -664,6 +686,7 @@ module.exports = {
     resetServerCount,
     setCustomLimit,
     setPremiumJoinDate,
+    setPremiumSource,
     approvePremiumRequest,
     rejectPremiumRequest,
     deleteVoteRecord,
