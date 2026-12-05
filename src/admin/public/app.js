@@ -86,32 +86,32 @@ if (!document.getElementById('admin-notification-keyframes')) {
 // ===== Message Template Functions =====
 const premiumBroadcastTemplate = {
     title: 'Premium Access',
-    content: `Unlock Full Access - Only $5/month
+    content: `Unlock Full Access - Starting at $5/month (Up to 3 Servers)
 
 Follow these simple steps:
-1. Click the card button below or open the Patreon link: https://www.patreon.com/c/tsio/membership
-2. Subscribe to the membership plan you like.
-3. Come back to this Discord server and click the approval button to request access.
-4. Type /premium to see your premium details.
+1. Open the Premium Dashboard: https://airtranslator.brevios.com/dashboard/premium
+2. Sign in with Discord, select up to 3 servers, and complete checkout on Gumroad.
+3. Premium activates automatically right after payment!
+4. Type /premium to see your server's premium details.
 
-Your subscription is securely handled by Patreon.com, and we do not process your payment details directly.
+Your subscription is securely handled by Gumroad, and we do not process your payment details directly.
 
-You will get a notification when your premium plan is enabled.`.trim(),
+You will get a DM notification as soon as your premium plan is enabled.`.trim(),
     color: '#9b59b6'
 };
 
 const unlimitedUsageBroadcastTemplate = {
     title: 'Unlimited Usage Offer',
-    content: `Get the most out of our service by purchasing a **subscription** and enjoy **unlimited usage every month**.
+    content: `Get the most out of our service by purchasing a **Gumroad subscription** and enjoy **unlimited usage across up to 3 servers**.
 
- **Secure payment via our official Patreon pricing page:**
-https://www.patreon.com/c/tsio/membership
+ **Instant automated activation via our Dashboard & Gumroad:**
+https://airtranslator.brevios.com/dashboard/premium
 
- **Limited-Time Bonus:**
-Subscribe now and claim a **FREE 7-day trial** (limited-time offer):
-https://www.patreon.com/c/tsio/membership
+ **Flexible Plans Available:**
+Choose Monthly ($5–$7), Quarterly, 6-Month, Yearly, or 2-Year billing:
+https://airtranslator.brevios.com/dashboard/premium
 
- **Note:** If you've already subscribed, you can start using the service immediately.`.trim(),
+ **Note:** Once payment is confirmed by Gumroad, your selected servers unlock automatically.`.trim(),
     color: '#f59e0b'
 };
 
