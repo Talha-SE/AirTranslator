@@ -62,9 +62,7 @@ function getGenAIClient() {
 // ==============================
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
 
-// Models — gemini-3.8-live, gemini-3.8-live-extended-thinking, gemini-3.1-flash-live-preview & gemini-2.5-flash-native-audio (turn-based)
-const GEMINI_38_LIVE_MODEL_ID = 'gemini-3.8-live';
-const GEMINI_38_EXTENDED_THINKING_MODEL_ID = 'gemini-3.8-live-extended-thinking';
+// Models — gemini-3.1-flash-live-preview & gemini-2.5-flash-native-audio (turn-based)
 const FLASH_MODEL_ID = 'gemini-3.1-flash-live-preview';
 const NATIVE_AUDIO_MODEL_ID = 'gemini-2.5-flash-native-audio-preview-12-2025';
 const GEMINI_INPUT_RATE = 16000;  // Gemini accepts 16kHz input
@@ -73,22 +71,6 @@ const PCM_SAMPLE_RATE = 48000;     // Discord audio sample rate
 const DISCORD_FRAME_SIZE = 960;    // 20ms at 48kHz
 
 const GEMINI_LIVE_MODELS = {
-  [GEMINI_38_LIVE_MODEL_ID]: {
-    modelId: GEMINI_38_LIVE_MODEL_ID,
-    label: '3.8 Live',
-    sampleRate: GEMINI_INPUT_RATE,
-    encoding: 'LINEAR16',
-    supportsBidi: true,
-    isTurnBased: true, // ultra-low latency conversational live model
-  },
-  [GEMINI_38_EXTENDED_THINKING_MODEL_ID]: {
-    modelId: GEMINI_38_EXTENDED_THINKING_MODEL_ID,
-    label: '3.8 Live Thinking',
-    sampleRate: GEMINI_INPUT_RATE,
-    encoding: 'LINEAR16',
-    supportsBidi: true,
-    isTurnBased: true, // live model with extended background reasoning
-  },
   [FLASH_MODEL_ID]: {
     modelId: FLASH_MODEL_ID,
     label: 'Flash Live',
@@ -158,7 +140,7 @@ const GEMINI_VOICES = {
 };
 
 const DEFAULT_VOICE = 'Aoede';
-const DEFAULT_MODEL = GEMINI_38_LIVE_MODEL_ID;
+const DEFAULT_MODEL = FLASH_MODEL_ID;
 /** Handled by liveTranslateService.js — continuous direct stream, no VAD/instructions */
 const LIVE_TRANSLATE_MODEL_ID = 'gemini-3.5-live-translate-preview';
 const OPUS_FRAME_DURATION_MS = 20;
@@ -458,6 +440,11 @@ function getLanguageName(langCode) {
  */
 async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetLanguage, modelId, client, voiceName, remainingMinutes = null) {
   const log = getLogger(guildId);
+
+  // Backwards-compatibility: fall back legacy removed 3.8 models to Flash Live (3.1)
+  if (modelId === 'gemini-3.8-live' || modelId === 'gemini-3.8-live-extended-thinking') {
+    modelId = FLASH_MODEL_ID;
+  }
 
   // ROUTE: gemini-3.5-live-translate-preview → direct-stream service (works differently:
   // continuous translation, no VAD, no system instructions, model auto-detects source language)
@@ -1308,61 +1295,6 @@ function buildTranslationSystemInstruction(sourceLanguage, targetLanguage) {
 }
 
 /**
- * Build the config for gemini-3.8-live.
- * Ultra-low latency flagship conversational live translation model.
- * Uses speechConfig + contextWindowCompression + systemInstruction.
- */
-function buildGemini38LiveConfig(state, systemInstruction) {
-  const voiceName = state.voiceName || DEFAULT_VOICE || 'Aoede';
-  return {
-    responseModalities: ['AUDIO'],
-    mediaResolution: 'MEDIA_RESOLUTION_MEDIUM',
-    temperature: 0.0,
-    systemInstruction: { parts: [{ text: systemInstruction }] },
-    speechConfig: {
-      voiceConfig: {
-        prebuiltVoiceConfig: {
-          voiceName,
-        },
-      },
-    },
-    contextWindowCompression: {
-      triggerTokens: '104857',
-      slidingWindow: { targetTokens: '52428' },
-    },
-  };
-}
-
-/**
- * Build the config for gemini-3.8-live-extended-thinking.
- * Live translation model with extended background reasoning for complex idioms and nuanced conversations.
- * Uses speechConfig + high thinkingLevel + contextWindowCompression + systemInstruction.
- */
-function buildGemini38ExtendedThinkingConfig(state, systemInstruction) {
-  const voiceName = state.voiceName || DEFAULT_VOICE || 'Aoede';
-  return {
-    responseModalities: ['AUDIO'],
-    mediaResolution: 'MEDIA_RESOLUTION_MEDIUM',
-    temperature: 0.0,
-    systemInstruction: { parts: [{ text: systemInstruction }] },
-    speechConfig: {
-      voiceConfig: {
-        prebuiltVoiceConfig: {
-          voiceName,
-        },
-      },
-    },
-    thinkingConfig: {
-      thinkingLevel: 'high',
-    },
-    contextWindowCompression: {
-      triggerTokens: '104857',
-      slidingWindow: { targetTokens: '52428' },
-    },
-  };
-}
-
-/**
  * Build the config for gemini-3.1-flash-live-preview.
  * This model uses speechConfig + contextWindowCompression + systemInstruction.
  * It listens, detects silence, and returns translated audio as a turn.
@@ -1427,9 +1359,6 @@ function buildNativeAudioConfig(state, systemInstruction) {
 async function connectGeminiSession(state) {
   const log = getLogger(state.guildId);
   const model = GEMINI_LIVE_MODELS[state.modelId] || GEMINI_LIVE_MODELS[DEFAULT_MODEL];
-  const isGemini38Extended = state.modelId === GEMINI_38_EXTENDED_THINKING_MODEL_ID;
-  const isGemini38Live = state.modelId === GEMINI_38_LIVE_MODEL_ID;
-  const isFlash = state.modelId === FLASH_MODEL_ID;
   const isNativeAudio = state.modelId === NATIVE_AUDIO_MODEL_ID;
 
   log.info(`🔌 Opening Gemini Live WebSocket session for model: ${state.modelId}...`);
@@ -1443,13 +1372,7 @@ async function connectGeminiSession(state) {
 
   // Build config based on model type (system instruction embedded at config level)
   let config;
-  if (isGemini38Extended) {
-    config = buildGemini38ExtendedThinkingConfig(state, systemInstruction);
-    log.info(`📖 Using Gemini 3.8 Live Extended Thinking config (voice: ${state.voiceName || 'Aoede'})`);
-  } else if (isGemini38Live) {
-    config = buildGemini38LiveConfig(state, systemInstruction);
-    log.info(`📖 Using Gemini 3.8 Live config (voice: ${state.voiceName || 'Aoede'})`);
-  } else if (isNativeAudio) {
+  if (isNativeAudio) {
     config = buildNativeAudioConfig(state, systemInstruction);
     log.info(`📖 Using Native Audio config (voice: ${state.voiceName || 'Aoede'})`);
   } else {
@@ -1594,11 +1517,7 @@ async function connectGeminiSession(state) {
 
   log.info(`📝 System instruction set: ${getLanguageName(state.sourceLanguage)} ↔ ${getLanguageName(state.targetLanguage)}`);
 
-  const modeLabel = isGemini38Extended
-    ? '3.8 Live Thinking'
-    : isGemini38Live
-    ? '3.8 Live'
-    : isNativeAudio
+  const modeLabel = isNativeAudio
     ? 'Native Audio batch'
     : 'Flash Live turn-based';
   log.success(`✅ Gemini Live session established (${modeLabel} mode)`);
@@ -2124,8 +2043,6 @@ module.exports = {
   GEMINI_LIVE_MODELS,
   DEFAULT_VOICE,
   DEFAULT_MODEL,
-  GEMINI_38_LIVE_MODEL_ID,
-  GEMINI_38_EXTENDED_THINKING_MODEL_ID,
   FLASH_MODEL_ID,
   NATIVE_AUDIO_MODEL_ID,
   LIVE_TRANSLATE_MODEL_ID,

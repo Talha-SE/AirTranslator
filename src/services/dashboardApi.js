@@ -534,7 +534,7 @@ router.get('/servers/:serverId', async (req, res) => {
           voiceChannelId: null,
           sourceLanguage: 'auto',
           targetLanguage: null,
-          model: 'gemini-3.8-live',
+          model: 'gemini-3.5-live-translate-preview',
           voice: 'Aoede',
         };
       }
@@ -941,7 +941,7 @@ router.get('/servers/:serverId/voice-call-translation', async (req, res) => {
         voiceChannelId: null,
         sourceLanguage: 'auto',
         targetLanguage: null,
-        model: 'gemini-3.8-live',
+        model: 'gemini-3.5-live-translate-preview',
         voice: 'Aoede',
       };
     }
@@ -1013,7 +1013,7 @@ router.post('/servers/:serverId/voice-call-translation', async (req, res) => {
       voiceChannelId: voiceChannelId || null,
       sourceLanguage: sourceLanguage || 'auto',
       targetLanguage: targetLanguage || null,
-      model: model || 'gemini-3.8-live',
+      model: model || 'gemini-3.5-live-translate-preview',
       voice: voice || 'Aoede',
       updatedBy: req.userSession?.user?.id || 'dashboard',
     };
@@ -1090,14 +1090,14 @@ router.post('/servers/:serverId/voice-call-translation/start', async (req, res) 
 
     const voiceChannelName = client.channels?.cache?.get(settings.voiceChannelId)?.name || settings.voiceChannelId;
     console.log(`[BOT API] 🎤 Starting voice call translation for server ${serverId} (requested by ${username})`);
-    console.log(`[BOT API] 📋 Config: Channel=${voiceChannelName}, Source=${settings.sourceLanguage || 'auto'}, Target=${settings.targetLanguage}, Model=${settings.model || 'gemini-3.8-live'}, Voice=${settings.voice || 'Aoede'}`);
+    console.log(`[BOT API] 📋 Config: Channel=${voiceChannelName}, Source=${settings.sourceLanguage || 'auto'}, Target=${settings.targetLanguage}, Model=${settings.model || 'gemini-3.5-live-translate-preview'}, Voice=${settings.voice || 'Aoede'}`);
 
     const result = await voiceCallTranslationService.startTranslation(
       serverId,
       settings.voiceChannelId,
       settings.sourceLanguage || 'auto',
       settings.targetLanguage,
-      settings.model || 'gemini-3.8-live',
+      settings.model || 'gemini-3.5-live-translate-preview',
       client,
       settings.voice || 'Aoede'
     );

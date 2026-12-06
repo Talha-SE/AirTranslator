@@ -202,7 +202,7 @@ module.exports = {
         let description =
             `Connecting to **${voiceChannel.name}**...\n\n` +
             `🌐 **${sourceLang}** → **${targetLang}**\n` +
-            `🤖 Model: \`${settings.model || 'gemini-3.8-live'}\`\n` +
+            `🤖 Model: \`${settings.model || 'gemini-3.5-live-translate-preview'}\`\n` +
             `🔊 Voice: \`${settings.voice || 'Aoede'}\``;
 
         if (remainingMinutes !== null) {
@@ -223,7 +223,7 @@ module.exports = {
             settings.voiceChannelId,
             settings.sourceLanguage || 'auto',
             settings.targetLanguage,
-            settings.model || 'gemini-3.8-live',
+            settings.model || 'gemini-3.5-live-translate-preview',
             interaction.client,
             settings.voice || 'Aoede',
             remainingMinutes
