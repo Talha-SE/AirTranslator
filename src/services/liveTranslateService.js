@@ -57,8 +57,10 @@ try {
 // ==============================
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
 
-/** The model id used by the dashboard / DB config for this direct service */
+/** The model ids supported by this direct live-translate service */
+const LIVE_TRANSLATE_4_MODEL_ID = 'gemini-4-live-translate';
 const LIVE_TRANSLATE_MODEL_ID = 'gemini-3.5-live-translate-preview';
+const LIVE_TRANSLATE_MODEL_IDS = new Set([LIVE_TRANSLATE_4_MODEL_ID, LIVE_TRANSLATE_MODEL_ID]);
 
 const GEMINI_INPUT_RATE = 16000;   // 16kHz PCM in (per Google docs)
 const GEMINI_OUTPUT_RATE = 24000;  // 24kHz PCM out (per Google docs)
@@ -870,7 +872,7 @@ async function createSessionInstance(state, targetLangCode, sessionLabel, isBidi
 
   let sessionRef = null;
   const session = await genAI.live.connect({
-    model: LIVE_TRANSLATE_MODEL_ID,
+    model: state.modelId || LIVE_TRANSLATE_4_MODEL_ID,
     config,
     callbacks: {
       onopen: () => {
@@ -1273,12 +1275,13 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
     }
     log.success('✅ Voice connection established');
 
+    const resolvedModelId = LIVE_TRANSLATE_MODEL_IDS.has(modelId) ? modelId : LIVE_TRANSLATE_4_MODEL_ID;
     state = {
       guildId,
       voiceChannelId,
       sourceLanguage: sourceLanguage || 'auto',
       targetLanguage,
-      modelId: LIVE_TRANSLATE_MODEL_ID,
+      modelId: resolvedModelId,
       client,
       connection,
       audioPlayer: createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Play } }),
@@ -1590,7 +1593,9 @@ async function cleanupAll() {
 }
 
 module.exports = {
+  LIVE_TRANSLATE_4_MODEL_ID,
   LIVE_TRANSLATE_MODEL_ID,
+  LIVE_TRANSLATE_MODEL_IDS,
   startTranslation,
   stopTranslation,
   isTranslationActive,

@@ -142,6 +142,7 @@ const GEMINI_VOICES = {
 const DEFAULT_VOICE = 'Aoede';
 const DEFAULT_MODEL = FLASH_MODEL_ID;
 /** Handled by liveTranslateService.js — continuous direct stream, no VAD/instructions */
+const LIVE_TRANSLATE_4_MODEL_ID = 'gemini-4-live-translate';
 const LIVE_TRANSLATE_MODEL_ID = 'gemini-3.5-live-translate-preview';
 const OPUS_FRAME_DURATION_MS = 20;
 
@@ -446,9 +447,9 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
     modelId = FLASH_MODEL_ID;
   }
 
-  // ROUTE: gemini-3.5-live-translate-preview → direct-stream service (works differently:
-  // continuous translation, no VAD, no system instructions, model auto-detects source language)
-  if (modelId === LIVE_TRANSLATE_MODEL_ID) {
+  // ROUTE: gemini-4-live-translate & gemini-3.5-live-translate-preview → direct-stream service
+  // (continuous translation, no VAD, no system instructions, model auto-detects source language)
+  if (modelId === LIVE_TRANSLATE_4_MODEL_ID || modelId === LIVE_TRANSLATE_MODEL_ID) {
     // A turn-based session may still own this guild — block double-start
     if (activeConnections.has(guildId)) {
       return { success: false, error: 'Translation already active for this guild' };
@@ -2045,5 +2046,6 @@ module.exports = {
   DEFAULT_MODEL,
   FLASH_MODEL_ID,
   NATIVE_AUDIO_MODEL_ID,
+  LIVE_TRANSLATE_4_MODEL_ID,
   LIVE_TRANSLATE_MODEL_ID,
 };
