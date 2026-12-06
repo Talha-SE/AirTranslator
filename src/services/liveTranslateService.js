@@ -1147,7 +1147,10 @@ async function setupUserStream(state, userId) {
   log.info(`🎧 [Live Translate] streaming ${username}'s mic continuously (no VAD — model handles it)`);
 
   pcmStream.on('data', (chunk) => {
-    if (!state.isRunning) return;
+    if (!state.isRunning || state.isPaused) {
+      info.accumulator = Buffer.alloc(0);
+      return;
+    }
     const now = Date.now();
     state.lastActivityTime = now;
     state.lastUserSpeechTime = now;
@@ -1291,6 +1294,7 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
       sessions: [],
       arbiter: null,
       isRunning: true,
+      isPaused: false,
       isReconnecting: false,
       startTime: Date.now(),
       lastActivityTime: Date.now(),
@@ -1556,6 +1560,49 @@ async function stopTranslation(guildId, client) {
   }
 }
 
+async function setPaused(guildId, paused, client = null) {
+  const state = activeSessions.get(guildId);
+  if (!state) return { success: false, error: 'No active session' };
+  const log = getLogger(guildId);
+  const nextPaused = Boolean(paused);
+  state.isPaused = nextPaused;
+
+  if (nextPaused) {
+    state.gatedPlaybackQueue = [];
+    state.translatedChunks = [];
+    state.translatedChunksSize = 0;
+    state.streamingBuffer = Buffer.alloc(0);
+    for (const info of state.activeStreams.values()) {
+      info.accumulator = Buffer.alloc(0);
+    }
+    try { state.audioPlayer?.stop(true); } catch (e) { /* ignore */ }
+  }
+
+  const activeClient = client || state.client;
+  try {
+    const guild = activeClient?.guilds?.cache?.get(guildId) || await activeClient?.guilds?.fetch(guildId).catch(() => null);
+    if (guild?.members?.me?.voice) {
+      await guild.members.me.voice.setDeaf(nextPaused, 'Voice translation paused/resumed');
+    }
+  } catch (e) {
+    log.warn(`⚠️ [Live Translate] Server deafen failed (${e.message}), falling back to selfDeaf`);
+    try {
+      state.connection?.rejoin({
+        channelId: state.voiceChannelId,
+        selfDeaf: nextPaused,
+        selfMute: false,
+      });
+    } catch (rejoinErr) { /* ignore */ }
+  }
+
+  log.info(nextPaused ? '⏸️ [Live Translate] Translation paused (bot deafened)' : '▶️ [Live Translate] Translation resumed');
+  return { success: true, isPaused: nextPaused };
+}
+
+function isPaused(guildId) {
+  return Boolean(activeSessions.get(guildId)?.isPaused);
+}
+
 function isTranslationActive(guildId) {
   return activeSessions.has(guildId);
 }
@@ -1576,6 +1623,7 @@ function getTranslationStatus(guildId) {
     sourceLanguage: state.sourceLanguage,
     targetLanguage: state.targetLanguage,
     modelId: state.modelId,
+    isPaused: Boolean(state.isPaused),
     voiceName: null, // model replicates the speaker's voice
     lastActivity: state.lastActivityTime,
     uptime: Date.now() - (state.startTime || Date.now()),
@@ -1598,6 +1646,8 @@ module.exports = {
   LIVE_TRANSLATE_MODEL_IDS,
   startTranslation,
   stopTranslation,
+  setPaused,
+  isPaused,
   isTranslationActive,
   isConnectionHealthy,
   getTranslationStatus,

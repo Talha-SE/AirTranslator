@@ -629,6 +629,75 @@ client.on('guildDelete', async (guild) => {
 });
 
 // Reactively check for STT auto-resume when voice states change
+const activeVoiceControlCards = new Map();
+
+async function sendVoiceControlCard(guild, voiceChannel, modelId) {
+    try {
+        const { buildVoiceControlCard } = require('./utils/translationCardBuilder');
+        const prevMsg = activeVoiceControlCards.get(guild.id);
+        if (prevMsg) {
+            await prevMsg.edit(buildVoiceControlCard({
+                guildId: guild.id,
+                voiceChannelId: voiceChannel.id,
+                modelId,
+                isStopped: true,
+            })).catch(() => {});
+            activeVoiceControlCards.delete(guild.id);
+        }
+
+        const payload = buildVoiceControlCard({
+            guildId: guild.id,
+            voiceChannelId: voiceChannel.id,
+            modelId,
+            isPaused: false,
+            isStopped: false,
+        });
+
+        let targetChannel = voiceChannel;
+        let sentMsg = null;
+        try {
+            if (targetChannel?.isTextBased?.()) {
+                sentMsg = await targetChannel.send(payload);
+            }
+        } catch (_) {
+            sentMsg = null;
+        }
+
+        if (!sentMsg) {
+            const me = guild.members.me;
+            const fallbackChannel =
+                (guild.systemChannel && me && guild.systemChannel.permissionsFor(me)?.has(['ViewChannel', 'SendMessages']) ? guild.systemChannel : null) ||
+                guild.channels.cache.find((ch) => ch.type === 0 && me && ch.permissionsFor(me)?.has(['ViewChannel', 'SendMessages']));
+            if (fallbackChannel) {
+                sentMsg = await fallbackChannel.send(payload).catch(() => null);
+            }
+        }
+
+        if (sentMsg) {
+            activeVoiceControlCards.set(guild.id, sentMsg);
+        }
+    } catch (e) {
+        logger.debug('[VCT Card] Failed to send voice control card', { error: e?.message });
+    }
+}
+
+async function markVoiceControlCardStopped(guildId, voiceChannelId, modelId) {
+    try {
+        const msg = activeVoiceControlCards.get(guildId);
+        if (!msg) return;
+        const { buildVoiceControlCard } = require('./utils/translationCardBuilder');
+        await msg.edit(buildVoiceControlCard({
+            guildId,
+            voiceChannelId: voiceChannelId || msg.channelId,
+            modelId,
+            isStopped: true,
+        })).catch(() => {});
+        activeVoiceControlCards.delete(guildId);
+    } catch (_) {
+        activeVoiceControlCards.delete(guildId);
+    }
+}
+
 client.on('voiceStateUpdate', async (oldState, newState) => {
     try {
         // Use the dedicated voice state handler if available
@@ -688,16 +757,22 @@ client.on('voiceStateUpdate', async (oldState, newState) => {
 
             logger.info(`[VCT Auto-Join] 🎤 First user joined — auto-starting VCT in "${voiceChannel.name}" (${guild.name})`);
 
-            await voiceCallTranslationService.startTranslation(
+            const activeModelId = vctSettings.model || 'gemini-4-live-translate';
+            const startResult = await voiceCallTranslationService.startTranslation(
                 guild.id,
                 targetChannelId,
                 vctSettings.sourceLanguage || 'auto',
                 vctSettings.targetLanguage,
-                vctSettings.model || 'gemini-3.8-live',
+                activeModelId,
                 client,
                 vctSettings.voice || 'Aoede',
                 null
             );
+
+            if (startResult?.success) {
+                const status = voiceCallTranslationService.getTranslationStatus(guild.id);
+                await sendVoiceControlCard(guild, voiceChannel, status?.modelId || activeModelId);
+            }
         }
 
         if (userLeft && humanMembers.size === 0) {
@@ -706,6 +781,7 @@ client.on('voiceStateUpdate', async (oldState, newState) => {
 
             logger.info(`[VCT Auto-Leave] 🔇 Channel empty — auto-stopping VCT (${guild.name})`);
             await voiceCallTranslationService.stopTranslation(guild.id, client);
+            await markVoiceControlCardStopped(guild.id, targetChannelId, vctSettings.model);
         }
     } catch (e) {
         logger.debug('[VCT] voiceStateUpdate handler failed', { error: e?.message });
@@ -935,6 +1011,46 @@ client.on(Events.InteractionCreate, async interaction => {
             logger.debug('[Button] Received button interaction', { customId, inGuild: interaction.inGuild(), userId: interaction.user?.id });
 
             // Guided Auto Setup flow buttons
+            if (customId.startsWith('vct_card_pause:')) {
+                const guildId = customId.split(':')[1] || interaction.guildId;
+                const VoiceCallTranslation = require('./models/VoiceCallTranslation');
+                const voiceCallTranslationService = require('./services/voiceCallTranslationService');
+                const { buildVoiceControlCard } = require('./utils/translationCardBuilder');
+
+                const vctSettings = await VoiceCallTranslation.findOne({ guildId }).lean();
+                const status = voiceCallTranslationService.getTranslationStatus(guildId);
+
+                if (!status?.active) {
+                    await interaction.update(buildVoiceControlCard({
+                        guildId,
+                        voiceChannelId: vctSettings?.voiceChannelId || interaction.channelId,
+                        modelId: vctSettings?.model,
+                        isStopped: true,
+                    }));
+                    activeVoiceControlCards.delete(guildId);
+                    return;
+                }
+
+                const inVoiceChannel = interaction.member?.voice?.channelId === status.voiceChannelId;
+                const hasAdminPerm = interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild) ||
+                    interaction.memberPermissions?.has(PermissionFlagsBits.Administrator);
+                if (!inVoiceChannel && !hasAdminPerm) {
+                    await interaction.reply({ content: `🔇 <#${status.voiceChannelId}>`, flags: MessageFlags.Ephemeral });
+                    return;
+                }
+
+                const currentlyPaused = voiceCallTranslationService.isPaused(guildId);
+                const res = await voiceCallTranslationService.setPaused(guildId, !currentlyPaused, interaction.client);
+                await interaction.update(buildVoiceControlCard({
+                    guildId,
+                    voiceChannelId: status.voiceChannelId,
+                    modelId: status.modelId,
+                    isPaused: Boolean(res?.isPaused),
+                    isStopped: false,
+                }));
+                return;
+            }
+
             if (customId === 'autosetup_continue') {
                 const key = `${interaction.guildId}:${interaction.user.id}`;
                 const state = global.autoSetupState.get(key);
@@ -1605,8 +1721,61 @@ client.on(Events.InteractionCreate, async interaction => {
     } else if (interaction.isStringSelectMenu()) {
         try {
             const customId = interaction.customId || '';
-            
-            // No string select menu handlers currently active
+
+            if (customId.startsWith('vct_card_model:')) {
+                const guildId = customId.split(':')[1] || interaction.guildId;
+                const VoiceCallTranslation = require('./models/VoiceCallTranslation');
+                const voiceCallTranslationService = require('./services/voiceCallTranslationService');
+                const { buildVoiceControlCard, resolveVoiceModelId } = require('./utils/translationCardBuilder');
+
+                const status = voiceCallTranslationService.getTranslationStatus(guildId);
+                const vctSettings = await VoiceCallTranslation.findOne({ guildId }).lean();
+                const targetVoiceChannelId = status?.voiceChannelId || vctSettings?.voiceChannelId || interaction.channelId;
+
+                const inVoiceChannel = interaction.member?.voice?.channelId === targetVoiceChannelId;
+                const hasAdminPerm = interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild) ||
+                    interaction.memberPermissions?.has(PermissionFlagsBits.Administrator);
+                if (!inVoiceChannel && !hasAdminPerm) {
+                    await interaction.reply({ content: `🔇 <#${targetVoiceChannelId}>`, flags: MessageFlags.Ephemeral });
+                    return;
+                }
+
+                const newModelId = resolveVoiceModelId(interaction.values?.[0]);
+                await interaction.deferUpdate();
+
+                const wasPaused = voiceCallTranslationService.isPaused(guildId);
+                await VoiceCallTranslation.findOneAndUpdate(
+                    { guildId },
+                    { model: newModelId, updatedBy: interaction.user?.id || null }
+                );
+
+                if (status?.active && status.modelId !== newModelId) {
+                    await voiceCallTranslationService.stopTranslation(guildId, interaction.client);
+                    const startRes = await voiceCallTranslationService.startTranslation(
+                        guildId,
+                        targetVoiceChannelId,
+                        vctSettings?.sourceLanguage || 'auto',
+                        vctSettings?.targetLanguage,
+                        newModelId,
+                        interaction.client,
+                        vctSettings?.voice || 'Aoede',
+                        null
+                    );
+                    if (startRes?.success && wasPaused) {
+                        await voiceCallTranslationService.setPaused(guildId, true, interaction.client);
+                    }
+                }
+
+                const updatedStatus = voiceCallTranslationService.getTranslationStatus(guildId);
+                await interaction.editReply(buildVoiceControlCard({
+                    guildId,
+                    voiceChannelId: targetVoiceChannelId,
+                    modelId: updatedStatus?.modelId || newModelId,
+                    isPaused: Boolean(updatedStatus?.isPaused),
+                    isStopped: !updatedStatus?.active,
+                }));
+                return;
+            }
         } catch (error) {
             console.error('String select menu error:', error);
             try {

@@ -13,11 +13,14 @@ const FLAGS_COMPONENTS_V2 = 32768; // 1 << 15 = IS_COMPONENTS_V2
 // Component type constants (matching Discord Components V2 spec)
 const TYPE_ACTION_ROW = 1;
 const TYPE_BUTTON = 2;
+const TYPE_STRING_SELECT = 3;
 const TYPE_TEXT_DISPLAY = 10;
+const TYPE_SEPARATOR = 14;
 const TYPE_CONTAINER = 17;
 
 // Button style constants (matching discord.js ButtonStyle)
 const BUTTON_STYLE_PRIMARY = 1;
+const BUTTON_STYLE_SECONDARY = 2;
 const BUTTON_STYLE_SUCCESS = 3;
 const BUTTON_STYLE_LINK = 5;
 
@@ -348,6 +351,136 @@ function buildPremiumContainer({ description, serverName, serverId, pricingUrl }
     };
 }
 
+const VOICE_MODEL_OPTIONS = [
+    {
+        id: 'gemini-4-live-translate',
+        label: 'Voice Live 4 (Instant)',
+        description: '⭐ Recommended • ⚡ <2s',
+        emoji: '⚡',
+    },
+    {
+        id: 'gemini-3.5-live-translate-preview',
+        label: 'Voice Live 3.5 (Instant)',
+        description: '⚡ Continuous Stream',
+        emoji: '⚡',
+    },
+    {
+        id: 'gemini-3.1-flash-live-preview',
+        label: 'Voice Live 3.1 (Batch)',
+        description: '🔄 Turn-based',
+        emoji: '🔄',
+    },
+    {
+        id: 'gemini-2.5-flash-native-audio-preview-12-2025',
+        label: 'Voice Live 2.5 (Batch)',
+        description: '🎙️ Native Audio',
+        emoji: '🎙️',
+    },
+];
+
+function resolveVoiceModelId(modelId) {
+    if (modelId === 'gemini-3.8-live' || modelId === 'gemini-3.8-live-extended-thinking') {
+        return 'gemini-3.1-flash-live-preview';
+    }
+    const found = VOICE_MODEL_OPTIONS.find((m) => m.id === modelId);
+    return found ? found.id : 'gemini-4-live-translate';
+}
+
+/**
+ * Build a modern Components V2 Voice Call Control Card.
+ * Icon-first layout for international users: model selector dropdown + pause/resume button.
+ *
+ * @param {Object}  options
+ * @param {string}  options.guildId
+ * @param {string}  options.voiceChannelId
+ * @param {string}  [options.modelId]
+ * @param {boolean} [options.isPaused]
+ * @param {boolean} [options.isStopped]
+ * @returns {Object} Raw Components V2 payload
+ */
+function buildVoiceControlCard({
+    guildId,
+    voiceChannelId,
+    modelId = 'gemini-4-live-translate',
+    isPaused = false,
+    isStopped = false,
+}) {
+    const resolvedModelId = resolveVoiceModelId(modelId);
+    const selectedModel = VOICE_MODEL_OPTIONS.find((m) => m.id === resolvedModelId) || VOICE_MODEL_OPTIONS[0];
+
+    const accentColor = isStopped ? 0x64748B : (isPaused ? 0xF59E0B : 0x22C55E);
+    const statusHeader = isStopped
+        ? `⏹️ 🎙️ <#${voiceChannelId}>`
+        : isPaused
+            ? `⏸️ 🔇 <#${voiceChannelId}>`
+            : `🟢 🎙️ <#${voiceChannelId}>`;
+
+    const pauseButton = isStopped
+        ? {
+            type: TYPE_BUTTON,
+            style: BUTTON_STYLE_SECONDARY,
+            emoji: { name: '⏹️' },
+            custom_id: `vct_card_pause:${guildId}`,
+            disabled: true,
+        }
+        : isPaused
+            ? {
+                type: TYPE_BUTTON,
+                style: BUTTON_STYLE_PRIMARY,
+                emoji: { name: '▶️' },
+                custom_id: `vct_card_pause:${guildId}`,
+            }
+            : {
+                type: TYPE_BUTTON,
+                style: BUTTON_STYLE_SUCCESS,
+                emoji: { name: '⏸️' },
+                custom_id: `vct_card_pause:${guildId}`,
+            };
+
+    return {
+        flags: FLAGS_COMPONENTS_V2,
+        components: [
+            {
+                type: TYPE_CONTAINER,
+                accent_color: accentColor,
+                components: [
+                    {
+                        type: TYPE_TEXT_DISPLAY,
+                        content: `${statusHeader}\n🤖 **${selectedModel.label}**`,
+                    },
+                    {
+                        type: TYPE_SEPARATOR,
+                        divider: true,
+                        spacing: 1,
+                    },
+                    {
+                        type: TYPE_ACTION_ROW,
+                        components: [
+                            {
+                                type: TYPE_STRING_SELECT,
+                                custom_id: `vct_card_model:${guildId}`,
+                                placeholder: `🤖 ${selectedModel.label}`,
+                                disabled: isStopped,
+                                options: VOICE_MODEL_OPTIONS.map((m) => ({
+                                    label: m.label,
+                                    value: m.id,
+                                    description: m.description,
+                                    emoji: { name: m.emoji },
+                                    default: m.id === resolvedModelId,
+                                })),
+                            },
+                        ],
+                    },
+                    {
+                        type: TYPE_ACTION_ROW,
+                        components: [pauseButton],
+                    },
+                ],
+            },
+        ],
+    };
+}
+
 module.exports = {
     buildAutoTranslationContainer,
     buildAutoTranslationButtons,
@@ -357,5 +490,8 @@ module.exports = {
     buildVoteCooldownContainer,
     buildRewardPendingContainer,
     buildPremiumContainer,
+    buildVoiceControlCard,
+    resolveVoiceModelId,
+    VOICE_MODEL_OPTIONS,
     FLAGS_COMPONENTS_V2,
 };

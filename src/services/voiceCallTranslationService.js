@@ -563,6 +563,7 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
         }
       }),
       isRunning: true,
+      isPaused: false,
       isReconnecting: false,
       geminiSession: null,
       activityTimeout: null,
@@ -1110,6 +1111,10 @@ async function setupUserStream(state, userId, source = 'direct') {
   let totalBytes = 0;
 
   pcmStream.on('data', (chunk) => {
+    if (!state.isRunning || state.isPaused) {
+      streamInfo.pcmAccumulator = Buffer.alloc(0);
+      return;
+    }
     totalBytes += chunk.length;
     state.lastActivityTime = Date.now();
     streamInfo.pcmAccumulator = Buffer.concat([streamInfo.pcmAccumulator, chunk]);
@@ -1229,6 +1234,7 @@ function setupRealtimeAudioPipeline(state) {
   // Listen for speaking start — triggers subscription (proactive setup below covers existing users)
   receiver.speaking.on('start', (userId) => {
     if (userId === state.client.user.id) return;
+    if (state.isPaused) return;
     // If user already subscribed via proactive setup, this is a no-op
     setupUserStream(state, userId);
   });
@@ -1954,6 +1960,55 @@ async function stopTranslation(guildId, client) {
   }
 }
 
+async function setPaused(guildId, paused, client = null) {
+  if (liveTranslateService.isTranslationActive(guildId)) {
+    return liveTranslateService.setPaused(guildId, paused, client);
+  }
+  const state = activeConnections.get(guildId);
+  if (!state) return { success: false, error: 'No active session' };
+  const log = getLogger(guildId);
+  const nextPaused = Boolean(paused);
+  state.isPaused = nextPaused;
+
+  if (nextPaused) {
+    state.translatedChunks = [];
+    state.translatedChunksSize = 0;
+    state.streamingBuffer = Buffer.alloc(0);
+    state.flashModelAudioParts = [];
+    for (const info of state.activeStreams.values()) {
+      info.pcmAccumulator = Buffer.alloc(0);
+    }
+    try { state.audioPlayer?.stop(true); } catch (e) { /* ignore */ }
+  }
+
+  const activeClient = client || state.client;
+  try {
+    const guild = activeClient?.guilds?.cache?.get(guildId) || await activeClient?.guilds?.fetch(guildId).catch(() => null);
+    if (guild?.members?.me?.voice) {
+      await guild.members.me.voice.setDeaf(nextPaused, 'Voice translation paused/resumed');
+    }
+  } catch (e) {
+    log.warn(`⚠️ Server deafen failed (${e.message}), falling back to selfDeaf`);
+    try {
+      state.connection?.rejoin({
+        channelId: state.voiceChannelId,
+        selfDeaf: nextPaused,
+        selfMute: false,
+      });
+    } catch (rejoinErr) { /* ignore */ }
+  }
+
+  log.info(nextPaused ? '⏸️ Translation paused (bot deafened)' : '▶️ Translation resumed');
+  return { success: true, isPaused: nextPaused };
+}
+
+function isPaused(guildId) {
+  if (liveTranslateService.isTranslationActive(guildId)) {
+    return liveTranslateService.isPaused(guildId);
+  }
+  return Boolean(activeConnections.get(guildId)?.isPaused);
+}
+
 /**
  * Check if translation is active for a guild
  */
@@ -1987,6 +2042,7 @@ function getTranslationStatus(guildId) {
     sourceLanguage: state.sourceLanguage,
     targetLanguage: state.targetLanguage,
     modelId: state.modelId,
+    isPaused: Boolean(state.isPaused),
     voiceName: state.voiceName,
     lastActivity: state.lastActivityTime,
     uptime: Date.now() - (state.startTime || Date.now()),
@@ -2033,6 +2089,8 @@ process.on('SIGTERM', cleanupAll);
 module.exports = {
   startTranslation,
   stopTranslation,
+  setPaused,
+  isPaused,
   isTranslationActive,
   isConnectionHealthy,
   getTranslationStatus,
