@@ -649,6 +649,22 @@ server.listen(PORT, '0.0.0.0', () => {
     console.log(`${'='.repeat(60)}\n`);
 });
 
+// Single startup catch-up: ensure app-scoped Gumroad webhooks and reconcile missed offline events
+const gumroadStartupTimer = setTimeout(async () => {
+    try {
+        const webhookSetup = await paymentsHandler.ensureGumroadResourceSubscriptions();
+        if (!webhookSetup.skipped) {
+            console.log(`🔗 [Gumroad Webhooks] Target: ${webhookSetup.postUrl} (registered=${webhookSetup.registered}, active=${webhookSetup.alreadyActive})`);
+        }
+        const syncResult = await paymentsHandler.reconcileAirTranslatorFromGumroad();
+        if (!syncResult.skipped) {
+            console.log(`🔄 [Gumroad Startup Sync] Reconciled ${syncResult.syncedCount} change(s), activated ${syncResult.activatedCount} missed subscription(s)`);
+        }
+    } catch (error) {
+        console.error('❌ [Gumroad Startup Sync] Failed:', error?.message || error);
+    }
+}, 5000);
+
 // Periodic exemption expiry checker - runs every 5 minutes
 const exemptionExpiryJob = nodeCron.schedule('*/5 * * * *', async () => {
     try {
@@ -676,6 +692,7 @@ const gumroadSyncJob = nodeCron.schedule('0 */6 * * *', async () => {
 // Graceful shutdown
 process.on('SIGTERM', () => {
     console.log(' Received SIGTERM, shutting down gracefully');
+    clearTimeout(gumroadStartupTimer);
     exemptionExpiryJob.stop();
     gumroadSyncJob.stop();
     server.close(() => {

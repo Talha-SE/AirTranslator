@@ -1573,11 +1573,18 @@ router.get('/premium/gumroad-subscription', async (req, res) => {
 
     const Payment = require('../models/Payment');
     const Server = require('../models/Server');
-    const { discoverAndActivateGumroadSaleForUser } = require('../admin/handlers/payments');
+    const { reconcileAirTranslatorFromGumroad, syncGumroadPaymentWithApi } = require('../admin/handlers/payments');
     const userId = String(session.user.id);
     let payment = await findUserGumroadPayment(Payment, userId, req.query.serverId);
     if (!payment) {
-      payment = await discoverAndActivateGumroadSaleForUser(userId, req.query.serverId);
+      const syncRes = await reconcileAirTranslatorFromGumroad({
+        targetUserId: userId,
+        targetServerId: req.query.serverId
+      });
+      payment = syncRes?.matchedPayment || await findUserGumroadPayment(Payment, userId, req.query.serverId);
+    } else if (!payment.gumroadLastVerifiedAt || (Date.now() - new Date(payment.gumroadLastVerifiedAt).getTime()) > 60000) {
+      const synced = await syncGumroadPaymentWithApi(payment);
+      payment = synced?.payment || payment;
     }
 
     const payload = await buildGumroadSubscriptionPayload(payment, Server);
@@ -1655,13 +1662,17 @@ router.post('/premium/gumroad-sync', async (req, res) => {
 
     const Payment = require('../models/Payment');
     const Server = require('../models/Server');
-    const { syncGumroadPaymentWithApi, discoverAndActivateGumroadSaleForUser } = require('../admin/handlers/payments');
+    const { syncGumroadPaymentWithApi, reconcileAirTranslatorFromGumroad } = require('../admin/handlers/payments');
     const userId = String(session.user.id);
     const requestedServerId = req.body?.serverId || req.query.serverId || '';
 
     let payment = await findUserGumroadPayment(Payment, userId, requestedServerId);
     if (!payment) {
-      payment = await discoverAndActivateGumroadSaleForUser(userId, requestedServerId);
+      const syncRes = await reconcileAirTranslatorFromGumroad({
+        targetUserId: userId,
+        targetServerId: requestedServerId
+      });
+      payment = syncRes?.matchedPayment || await findUserGumroadPayment(Payment, userId, requestedServerId);
     }
     if (!payment) {
       return res.json({
