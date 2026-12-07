@@ -4,18 +4,18 @@ const { togglePersonalTranslation, getPersonalTranslationProfile } = require('..
 module.exports = {
     data: new SlashCommandBuilder()
         .setName('personalbuddy')
-        .setDescription('Configure Personal Translation Buddy for your account (works in DMs & any server)')
+        .setDescription('Enable/disable Personal Buddy for your account (works in DMs, Group DMs & any server)')
         .addBooleanOption(option =>
             option.setName('enabled')
-                .setDescription('Enable or disable personal translation buddy')
+                .setDescription('Enable or disable Personal Translation Buddy')
                 .setRequired(true))
         .addStringOption(option =>
-            option.setName('languages')
-                .setDescription('Comma-separated list of languages to translate to (e.g., "korean,spanish,french")')
+            option.setName('language')
+                .setDescription('Output language to translate messages into (e.g., "english", "spanish", "korean")')
                 .setRequired(false))
         .addStringOption(option =>
             option.setName('delivery')
-                .setDescription('Where to show your personal translations')
+                .setDescription('Where to show your translations')
                 .addChoices(
                     { name: 'Hidden in chat (Only you see it)', value: 'ephemeral' },
                     { name: 'Send privately to Bot DM', value: 'dm' }
@@ -26,7 +26,7 @@ module.exports = {
 
     async execute(interaction) {
         const enabled = interaction.options.getBoolean('enabled');
-        const languagesInput = interaction.options.getString('languages');
+        const languageInput = interaction.options.getString('language');
         const deliveryInput = interaction.options.getString('delivery');
         const userId = interaction.user.id;
 
@@ -34,32 +34,31 @@ module.exports = {
             const existing = await getPersonalTranslationProfile(userId);
             const deliveryMode = deliveryInput || existing?.deliveryMode || 'ephemeral';
 
-            // Parse languages if provided, otherwise preserve existing or fall back to defaults
-            let targetLanguages = [];
-            if (enabled && languagesInput) {
-                targetLanguages = languagesInput.toLowerCase()
-                    .split(',')
-                    .map(lang => lang.trim())
-                    .filter(lang => lang.length > 0);
+            let outputLanguage = '';
+            if (enabled && languageInput) {
+                outputLanguage = languageInput.toLowerCase().split(',')[0].trim();
             } else if (enabled && Array.isArray(existing?.targetLanguages) && existing.targetLanguages.length > 0) {
-                targetLanguages = existing.targetLanguages;
+                outputLanguage = existing.targetLanguages[0].toLowerCase().trim();
             }
 
-            if (enabled && targetLanguages.length === 0) {
-                targetLanguages = ['korean', 'spanish', 'english'];
+            if (enabled && !outputLanguage) {
+                outputLanguage = 'english';
             }
 
-            // Update personal translation settings
+            const targetLanguages = outputLanguage ? [outputLanguage] : [];
             const result = await togglePersonalTranslation(userId, enabled, targetLanguages, deliveryMode);
-            
+
             if (!result) {
                 return interaction.reply({
-                    content: '❌ There was an error updating your personal translation buddy settings.',
+                    content: '❌ There was an error updating your Personal Translation Buddy settings.',
                     flags: MessageFlags.Ephemeral
                 });
             }
 
-            // Create response embed with improved design
+            const displayLang = outputLanguage
+                ? outputLanguage.charAt(0).toUpperCase() + outputLanguage.slice(1)
+                : 'English';
+
             const deliveryLabel = deliveryMode === 'dm'
                 ? '📩 **Bot DM** — sent privately to your DM with Air Translator'
                 : '👁️ **Hidden In-Chat** — shown inline, visible only to you';
@@ -67,25 +66,22 @@ module.exports = {
             const embed = new EmbedBuilder()
                 .setColor(enabled ? '#10b981' : '#ef4444')
                 .setTitle(`${enabled ? '✅' : '❌'} Personal Translation Buddy ${enabled ? 'Activated' : 'Deactivated'}`)
-                .setDescription(enabled ?
-                    `🎉 **Your personal translator is active on your Discord account!**\n\n> Works in **1-on-1 DMs, Group DMs, and any server** — no server setup needed.` :
-                    `> Your personal translation buddy has been deactivated.`)
-                .addFields(
-                    {
-                        name: `${enabled ? '🚀' : '💭'} How It Works`,
-                        value: enabled ?
-                            '**1️⃣ Right-click / Long-press** any message → **Apps → Translate**\n**2️⃣ Or react** with a flag emoji (🇰🇷 🇪🇸 🇫🇷) in any server with the bot\n**3️⃣ Private to you** — works anywhere, independent of server settings' :
-                            '> Personal translation feature is now inactive. Use `/personalbuddy enabled:true` to reactivate.',
-                        inline: false
-                    }
-                );
+                .setDescription(enabled
+                    ? '🎉 **Active on your personal Discord account!**\n\n> Works in **1-on-1 DMs, Group DMs, and any server** — only for you, without affecting anyone else or needing a server setup.'
+                    : '> Personal Translation Buddy has been deactivated for your account.')
+                .addFields({
+                    name: `${enabled ? '🚀' : '💭'} How to Use`,
+                    value: enabled
+                        ? '**1️⃣ Right-click** (Desktop) or **Long-press** (Mobile) on any message\n**2️⃣ Tap `Apps` → `Translate`**\n**3️⃣ Read privately** — input language is auto-detected automatically'
+                        : '> Run `/personalbuddy enabled:true language:"english"` anytime to reactivate.',
+                    inline: false
+                });
 
             if (enabled) {
                 embed.addFields(
                     {
-                        name: '🎯 Your Target Languages',
-                        value: `> **${targetLanguages.map(lang =>
-                            `${lang.charAt(0).toUpperCase() + lang.slice(1)}`).join(' • ')}**`,
+                        name: '🎯 Output Language',
+                        value: `> **${displayLang}** *(input language is auto-detected)*`,
                         inline: false
                     },
                     {
@@ -97,20 +93,19 @@ module.exports = {
             }
 
             embed
-                .setFooter({ 
+                .setFooter({
                     text: `Personal Translation Buddy • ${interaction.user.username}`,
                     iconURL: interaction.user.displayAvatarURL()
                 })
                 .setTimestamp();
 
-            // Optionally show a "Personal Buddy App" button that opens an external
-            // OAuth/authorize or dashboard URL, if configured via env.
             const components = [];
-            const authUrl = process.env.PERSONAL_BUDDY_AUTH_URL;
+            const authUrl = process.env.PERSONAL_BUDDY_AUTH_URL ||
+                'https://discord.com/oauth2/authorize?client_id=1380177061032759416&integration_type=1&scope=applications.commands';
             if (authUrl && typeof authUrl === 'string' && authUrl.trim().length > 0) {
                 const row = new ActionRowBuilder().addComponents(
                     new ButtonBuilder()
-                        .setLabel('Open Personal Buddy App')
+                        .setLabel('Add App to My Account')
                         .setStyle(ButtonStyle.Link)
                         .setURL(authUrl.trim())
                 );
@@ -121,17 +116,15 @@ module.exports = {
                 embeds: [embed],
                 flags: MessageFlags.Ephemeral
             };
-
             if (components.length > 0) {
                 replyPayload.components = components;
             }
 
             return interaction.reply(replyPayload);
-            
         } catch (error) {
             console.error('Error in personal buddy command:', error);
             return interaction.reply({
-                content: '❌ There was an error processing your personal translation buddy settings.',
+                content: '❌ There was an error processing your Personal Translation Buddy settings.',
                 flags: MessageFlags.Ephemeral
             });
         }

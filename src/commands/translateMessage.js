@@ -1,11 +1,80 @@
 const { ContextMenuCommandBuilder, ApplicationCommandType, MessageFlags } = require('discord.js');
-const { getPersonalTranslationSettings, getToneSettings, recordPersonalTranslation } = require('../services/databaseService');
-const { translateText, detectLanguage } = require('../services/mistralService');
+const axios = require('axios');
+const { getPersonalTranslationSettings, recordPersonalTranslation } = require('../services/databaseService');
 const { getLanguageDisplayName, getLanguageFlag } = require('../utils/flagMapping');
-const { AUTO_DETECT_LANGUAGE } = require('../utils/constants');
 
-const TRANSLATE_MODEL = 'nvidia/nemotron-3.5-super-vl-120b-a12b';
-const TRANSLATE_FALLBACK_MODEL = 'mistral-code-latest';
+// Dedicated NVIDIA configuration for Personal Buddy (same model for primary & retry)
+const NVIDIA_API_URL = 'https://integrate.api.nvidia.com/v1/chat/completions';
+const NVIDIA_API_KEY = process.env.NVIDIA_API_KEY || '';
+const PERSONAL_BUDDY_NVIDIA_MODEL = 'nvidia/nemotron-3.5-super-vl-120b-a12b';
+
+/**
+ * Translate text using the dedicated NVIDIA model (and retry with the same NVIDIA model).
+ * Auto-detects input language, preserves line breaks/spacing and speaker tone,
+ * and smartly fixes minor typos, wrong words, or grammatical pronouns without changing meaning.
+ *
+ * @param {string} text
+ * @param {string} outputLanguage
+ * @param {number} [maxRetries=3]
+ * @returns {Promise<string>}
+ */
+async function translateWithPersonalBuddyNvidia(text, outputLanguage, maxRetries = 3) {
+    if (!NVIDIA_API_KEY) {
+        throw new Error('NVIDIA_API_KEY is not configured');
+    }
+
+    const displayOutputLang = getLanguageDisplayName(outputLanguage) || outputLanguage;
+
+    const systemPrompt = [
+        `You are a smart personal translation assistant.`,
+        `Auto-detect the input language of the user's message and translate it into ${displayOutputLang}.`,
+        `Rules:`,
+        `1. Keep the exact tone, intent, line breaks, and spacing of the original message.`,
+        `2. Smartly fix obvious typos, spelling mistakes, wrong words, or broken grammatical pronouns in the source text if needed so the translation reads naturally, without adding or changing anything else.`,
+        `3. Preserve mentions (<@...>, <#...>, <@&...>), URLs, emojis, and code formatting as-is.`,
+        `4. If the message is already in ${displayOutputLang} and has no errors to fix, return it cleanly as-is.`,
+        `5. Output ONLY the translated text — no explanations, no quotes, no labels.`
+    ].join('\n');
+
+    const payload = {
+        model: PERSONAL_BUDDY_NVIDIA_MODEL,
+        messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: text }
+        ],
+        temperature: 0.1,
+        max_tokens: 2048,
+        reasoning_effort: 'none'
+    };
+
+    let lastError = null;
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+        try {
+            const response = await axios.post(NVIDIA_API_URL, payload, {
+                headers: {
+                    'Authorization': `Bearer ${NVIDIA_API_KEY}`,
+                    'Content-Type': 'application/json'
+                },
+                timeout: 25000
+            });
+
+            const content = response?.data?.choices?.[0]?.message?.content;
+            if (content && content.trim()) {
+                return content.trim();
+            }
+            throw new Error('Empty response from NVIDIA model');
+        } catch (err) {
+            lastError = err;
+            const status = err?.response?.status;
+            const retryable = !status || status === 429 || status >= 500;
+            console.warn(`[PersonalBuddy] NVIDIA attempt ${attempt}/${maxRetries} failed:`, err?.message || err);
+            if (!retryable || attempt === maxRetries) break;
+            await new Promise((resolve) => setTimeout(resolve, 600 * attempt));
+        }
+    }
+
+    throw lastError || new Error('Personal Buddy translation failed');
+}
 
 module.exports = {
     data: new ContextMenuCommandBuilder()
@@ -19,79 +88,48 @@ module.exports = {
         const message = interaction.options.getMessage('message');
 
         try {
-            // Check personal buddy settings
             const personalSettings = await getPersonalTranslationSettings(userId);
 
             if (!personalSettings || !personalSettings.enabled) {
                 return interaction.reply({
-                    content: '❌ Personal Translation Buddy is not enabled.\n\nEnable it with `/personalbuddy enabled:true languages:korean,spanish` first,\nor react with a flag emoji on any message instead.',
+                    content: '❌ Personal Translation Buddy is not enabled on your account.\n\nRun `/personalbuddy enabled:true language:english` (or enable it on the dashboard) first.',
                     flags: MessageFlags.Ephemeral
                 });
             }
 
-            // Defer the reply — translation may take a moment
             await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
-            const targetLanguages = (personalSettings.targetLanguages && personalSettings.targetLanguages.length > 0)
-                ? personalSettings.targetLanguages
-                : ['korean', 'spanish', 'english'];
+            const outputLanguage = (Array.isArray(personalSettings.targetLanguages) && personalSettings.targetLanguages.length > 0)
+                ? personalSettings.targetLanguages[0].toLowerCase()
+                : 'english';
             const deliveryMode = personalSettings.deliveryMode === 'dm' ? 'dm' : 'ephemeral';
 
-            // Get message content
-            const hasTextContent = message.content && message.content.trim().length > 0;
-            if (!hasTextContent) {
+            const content = message?.content?.trim();
+            if (!content) {
                 return interaction.editReply({ content: '❌ This message has no text content to translate.' });
             }
 
-            // Detect source language
-            const sourceLanguage = await detectLanguage(message.content);
-
-            // Translate to each target language
-            const translations = [];
-            for (const lang of targetLanguages) {
-                const langLower = lang.toLowerCase();
-                // Skip if same language
-                if (sourceLanguage && langLower === sourceLanguage) continue;
-                if (langLower === AUTO_DETECT_LANGUAGE) continue;
-
-                try {
-                    const toneSettings = message.guild ? await getToneSettings(message.guild.id, message.channel.id) : false;
-                    const translated = await translateText(message.content, langLower, sourceLanguage, toneSettings, undefined, TRANSLATE_MODEL, TRANSLATE_FALLBACK_MODEL);
-                    if (translated && translated.trim()) {
-                        translations.push({ lang: langLower, text: translated.trim() });
-                    }
-                } catch (err) {
-                    console.error(`Personal buddy translate error (${lang}):`, err.message);
-                }
-            }
-
-            if (translations.length === 0) {
-                return interaction.editReply({ content: '❌ Could not translate this message. It may already be in your target language(s).' });
-            }
-
-            // Build clean translation text (one line per language)
-            const translationLines = translations.map(t =>
-                `${getLanguageFlag(t.lang)} **${getLanguageDisplayName(t.lang)}**\n${t.text.length > 1500 ? t.text.substring(0, 1497) + '...' : t.text}`
-            ).join('\n\n');
+            const translated = await translateWithPersonalBuddyNvidia(content, outputLanguage);
+            const flag = getLanguageFlag(outputLanguage);
+            const displayLang = getLanguageDisplayName(outputLanguage);
+            const formatted = `${flag ? `${flag} ` : ''}**${displayLang}**\n${translated.length > 1800 ? `${translated.substring(0, 1797)}...` : translated}`;
 
             if (deliveryMode === 'dm') {
                 try {
-                    await interaction.user.send({ content: translationLines });
+                    await interaction.user.send({ content: formatted });
                     await interaction.editReply({ content: '✅ Translation sent to your DMs!' });
                 } catch (dmErr) {
                     console.warn('Cannot DM user:', interaction.user.username, dmErr.message);
-                    await interaction.editReply({ content: translationLines });
+                    await interaction.editReply({ content: formatted });
                 }
             } else {
-                await interaction.editReply({ content: translationLines });
+                await interaction.editReply({ content: formatted });
             }
 
-            // Record translation
             await recordPersonalTranslation(userId);
-
         } catch (error) {
-            console.error('Error in Translate context menu:', error);
-            const msg = '❌ There was an error translating this message.';
+            console.error('Error in Personal Buddy Translate command:', error);
+            const msg = '❌ There was an error translating this message. Please try again.';
             if (interaction.deferred) {
                 await interaction.editReply({ content: msg }).catch(() => {});
             } else {
