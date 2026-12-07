@@ -387,6 +387,8 @@ a:hover {
 /* Main Content */
 .main-content {
     flex: 1;
+    min-width: 0;
+    max-width: 100%;
     margin-left: var(--sidebar-width);
     transition: margin-left var(--transition-smooth);
     display: flex;
@@ -521,16 +523,20 @@ a:hover {
 
 .page-content {
     flex: 1;
+    min-width: 0;
+    width: 100%;
     padding: 24px;
     overflow-y: auto;
+    overflow-x: hidden;
 }
 
 /* ===== Stats Grid ===== */
 .stats-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
     gap: 20px;
     margin-bottom: 24px;
+    min-width: 0;
 }
 
 .stat-card {
@@ -603,6 +609,8 @@ a:hover {
     box-shadow: var(--shadow-sm);
     overflow: hidden;
     margin-bottom: 24px;
+    min-width: 0;
+    max-width: 100%;
 }
 
 .card-header {
@@ -2075,6 +2083,16 @@ textarea.form-control {
     font-weight: 700;
     font-size: 14px;
     border: 1px solid var(--border-color);
+}
+
+.charts-grid > * {
+    min-width: 0;
+}
+
+@media (max-width: 1024px) {
+    .charts-grid {
+        grid-template-columns: 1fr;
+    }
 }
 
 /* ===== Mobile Responsiveness ===== */
