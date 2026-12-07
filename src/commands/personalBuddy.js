@@ -4,14 +4,14 @@ const { togglePersonalTranslation, getPersonalTranslationProfile } = require('..
 module.exports = {
     data: new SlashCommandBuilder()
         .setName('personalbuddy')
-        .setDescription('Enable/disable Personal Buddy for your account (works in DMs, Group DMs & any server)')
-        .addBooleanOption(option =>
-            option.setName('enabled')
-                .setDescription('Enable or disable Personal Translation Buddy')
-                .setRequired(true))
+        .setDescription('Enable Personal Buddy with your output language (works in DMs, Group DMs & any server)')
         .addStringOption(option =>
             option.setName('language')
                 .setDescription('Output language to translate messages into (e.g., "english", "spanish", "korean")')
+                .setRequired(false))
+        .addBooleanOption(option =>
+            option.setName('enabled')
+                .setDescription('Enable or disable Personal Translation Buddy (defaults to true)')
                 .setRequired(false))
         .addStringOption(option =>
             option.setName('delivery')
@@ -25,7 +25,8 @@ module.exports = {
         .setIntegrationTypes(0, 1), // GUILD_INSTALL=0, USER_INSTALL=1
 
     async execute(interaction) {
-        const enabled = interaction.options.getBoolean('enabled');
+        const enabledOpt = interaction.options.getBoolean('enabled');
+        const enabled = enabledOpt !== null ? enabledOpt : true;
         const languageInput = interaction.options.getString('language');
         const deliveryInput = interaction.options.getString('delivery');
         const userId = interaction.user.id;
