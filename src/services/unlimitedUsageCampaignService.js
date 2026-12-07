@@ -90,7 +90,10 @@ async function maybeSendUnlimitedUsageOffer({ guild, preferredChannel = null, se
             return { sent: false, reason: 'no_channel', translationCount };
         }
 
-        const template = getUnlimitedUsageOfferTemplate();
+        const template = getUnlimitedUsageOfferTemplate({
+            serverId,
+            serverName: guild?.name || ''
+        });
         const embed = new EmbedBuilder()
             .setTitle(template.title)
             .setDescription(template.content)

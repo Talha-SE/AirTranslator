@@ -61,6 +61,18 @@ const paymentSchema = new mongoose.Schema({
         type: String,
         default: ''
     },
+    gumroadManageUrl: {
+        type: String,
+        default: ''
+    },
+    cancelledAt: {
+        type: Date,
+        default: null
+    },
+    gumroadLastVerifiedAt: {
+        type: Date,
+        default: null
+    },
     processedSaleIds: {
         type: [String],
         default: []

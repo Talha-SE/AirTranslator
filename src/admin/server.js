@@ -661,10 +661,23 @@ const exemptionExpiryJob = nodeCron.schedule('*/5 * * * *', async () => {
 
 console.log(' Exemption expiry checker scheduled (every 5 minutes)');
 
+// Periodic Gumroad subscription reconciliation - runs every 6 hours (when GUMROAD_ACCESS_TOKEN is set)
+const gumroadSyncJob = nodeCron.schedule('0 */6 * * *', async () => {
+    try {
+        const result = await paymentsHandler.runGumroadSyncPass();
+        if (!result.skipped) {
+            console.log(`🔄 [Gumroad Sync] Reconciled ${result.syncedCount} subscription(s)`);
+        }
+    } catch (error) {
+        console.error('❌ [Gumroad Sync] Error in scheduled sync:', error);
+    }
+});
+
 // Graceful shutdown
 process.on('SIGTERM', () => {
     console.log(' Received SIGTERM, shutting down gracefully');
     exemptionExpiryJob.stop();
+    gumroadSyncJob.stop();
     server.close(() => {
         console.log(' Server closed');
         process.exit(0);

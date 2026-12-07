@@ -520,8 +520,25 @@ async function updatePaymentStatusFromBody(data, res) {
 }
 
 /**
+ * Resolve the Gumroad self-service subscription management URL for a payment/subscriber.
+ */
+function resolveGumroadManageUrl(payment, subscriberId = null, data = null) {
+    const subId = String(
+        subscriberId || payment?.gumroadSubscriptionId || payment?.gumroadSubscriberId || data?.subscription_id || data?.subscripion_id || ''
+    ).trim();
+    const explicit = String(
+        data?.subscription_manage_url ||
+        data?.receipt_url ||
+        payment?.gumroadManageUrl ||
+        (subId ? `https://app.gumroad.com/subscriptions/${encodeURIComponent(subId)}/manage` : '')
+    ).trim();
+    return explicit || 'https://app.gumroad.com/library';
+}
+
+/**
  * Handle Gumroad Ping webhook events (sale, subscription_created, subscription_updated,
- * subscription_cancelled, subscription_ended, refund, etc.) and automate server premium.
+ * subscription_cancelled, cancellation, subscription_restarted, subscription_ended, refund, etc.)
+ * and automate server premium.
  */
 async function handleGumroadWebhook(data, res) {
     try {
@@ -535,8 +552,14 @@ async function handleGumroadWebhook(data, res) {
             return;
         }
 
-        if (expectedProductId && data.product_id !== expectedProductId) {
-            console.warn(`⚠️ [Gumroad Webhook] Rejected product_id: "${data.product_id || 'missing'}"`);
+        const incomingProductIds = [
+            data.product_id,
+            data.short_product_id,
+            data.product_permalink
+        ].map(v => String(v || '').trim()).filter(Boolean);
+
+        if (expectedProductId && !incomingProductIds.includes(expectedProductId)) {
+            console.warn(`⚠️ [Gumroad Webhook] Rejected product_id: "${data.product_id || 'missing'}" (short="${data.short_product_id || ''}", permalink="${data.product_permalink || ''}")`);
             res.writeHead(403, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ success: false, error: 'Invalid or missing product_id' }));
             return;
@@ -584,7 +607,10 @@ async function handleGumroadWebhook(data, res) {
         const isRefunded = String(data.refunded || '').toLowerCase() === 'true';
         const isDisputed = String(data.disputed || '').toLowerCase() === 'true';
         const isEnded = resourceName === 'subscription_ended' || isRefunded || isDisputed;
-        const isCancelledPendingEnd = resourceName === 'subscription_cancelled';
+        const isCancelledPendingEnd = !isEnded && (
+            resourceName === 'subscription_cancelled' ||
+            resourceName === 'cancellation'
+        );
 
         const { durationDays, planType } = resolveGumroadPlanDuration(data);
         const rawPriceCents = Number(data.price);
@@ -629,6 +655,10 @@ async function handleGumroadWebhook(data, res) {
         const discordServerId = discordServerIds.join(', ') || serverIdCandidates.find(Boolean) || '';
 
         const status = isEnded ? 'expired' : (isCancelledPendingEnd ? 'cancelled' : 'active');
+        const manageUrl = resolveGumroadManageUrl(existingPayment, subscriptionId, data);
+        const cancelledAt = isCancelledPendingEnd
+            ? (existingPayment?.cancelledAt || new Date())
+            : (isEnded ? (existingPayment?.cancelledAt || null) : null);
         const notes = `Gumroad ${resourceName} | Email: ${data.email || 'N/A'} | UserID: ${discordUserId || 'N/A'} | ServerID: ${discordServerId || 'N/A'}`;
 
         const updateQuery = {
@@ -640,6 +670,9 @@ async function handleGumroadWebhook(data, res) {
                 discordServerId,
                 gumroadSubscriptionId: subscriptionId,
                 gumroadSaleId: saleId,
+                gumroadManageUrl: manageUrl,
+                cancelledAt,
+                gumroadLastVerifiedAt: new Date(),
                 durationDays,
                 planName: 'Gumroad',
                 tierName,
@@ -740,6 +773,160 @@ async function handleGumroadWebhook(data, res) {
     }
 }
 
+/**
+ * Sync a single Gumroad Payment record against Gumroad API v2 (when GUMROAD_ACCESS_TOKEN is set).
+ * Catches missed renewals, cancellations, or ended/failed-payment subscriptions.
+ */
+async function syncGumroadPaymentWithApi(payment) {
+    const accessToken = String(process.env.GUMROAD_ACCESS_TOKEN || '').trim();
+    const subscriptionId = String(payment?.gumroadSubscriptionId || '').trim();
+    if (!accessToken || !subscriptionId || !payment) {
+        return { payment, state: null };
+    }
+
+    try {
+        const axios = require('axios');
+        const resp = await axios.get(
+            `https://api.gumroad.com/v2/subscribers/${encodeURIComponent(subscriptionId)}`,
+            {
+                headers: { Authorization: `Bearer ${accessToken}` },
+                timeout: 6000
+            }
+        );
+        const sub = resp?.data?.subscriber;
+        if (!sub) return { payment, state: null };
+
+        const rawStatus = String(sub.status || '').trim().toLowerCase();
+        const cancelledAtRaw = sub.cancelled_at || sub.user_requested_cancellation_at || null;
+        const isEnded = rawStatus === 'ended' || rawStatus === 'failed_payment' || Boolean(sub.ended_at);
+        const isCancelled = !isEnded && (
+            rawStatus === 'cancelled' ||
+            rawStatus === 'canceled' ||
+            rawStatus === 'pending_cancellation' ||
+            Boolean(cancelledAtRaw)
+        );
+        const isAlive = rawStatus === 'alive' && !isCancelled && !isEnded;
+
+        let changed = false;
+        if (isEnded && payment.status !== 'expired') {
+            payment.status = 'expired';
+            if (cancelledAtRaw && !payment.cancelledAt) {
+                payment.cancelledAt = new Date(cancelledAtRaw);
+            }
+            changed = true;
+
+            // Apply 24-hour grace window on declined/ended subscriptions (matching webhook handler)
+            const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+            const graceCutoff = Date.now() + ONE_DAY_MS;
+            const serverIds = String(payment.discordServerId || '')
+                .split(/[\s,]+/)
+                .map(id => id.trim())
+                .filter(id => /^\d{17,20}$/.test(id))
+                .slice(0, 3);
+
+            for (const targetServerId of serverIds) {
+                const serverSettings = await monetizationService.getServerSettings(targetServerId);
+                if (serverSettings.premiumSource === 'manual') continue;
+                const currentExpiry = serverSettings.exemptUntil ? new Date(serverSettings.exemptUntil).getTime() : 0;
+                if (currentExpiry <= Date.now()) {
+                    serverSettings.isExempt = false;
+                    serverSettings.exemptUntil = null;
+                    serverSettings.isRestricted = true;
+                } else {
+                    serverSettings.exemptUntil = new Date(Math.min(currentExpiry, graceCutoff));
+                }
+                await monetizationService.updateServerSettings(targetServerId, serverSettings);
+            }
+        } else if (isCancelled && payment.status !== 'cancelled') {
+            payment.status = 'cancelled';
+            payment.cancelledAt = cancelledAtRaw ? new Date(cancelledAtRaw) : (payment.cancelledAt || new Date());
+            changed = true;
+        } else if (isAlive && payment.status !== 'active') {
+            payment.status = 'active';
+            payment.cancelledAt = null;
+            changed = true;
+        }
+
+        // Catch missed renewal sales if Gumroad has a newer purchase_id
+        if (isAlive && Array.isArray(sub.purchase_ids) && sub.purchase_ids.length > 0) {
+            const latestSaleId = String(sub.purchase_ids[sub.purchase_ids.length - 1] || '').trim();
+            const alreadyKnown =
+                latestSaleId === payment.gumroadSaleId ||
+                (Array.isArray(payment.processedSaleIds) && payment.processedSaleIds.includes(latestSaleId));
+            if (latestSaleId && !alreadyKnown) {
+                const durationDays = payment.durationDays || 31;
+                const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+                const serverIds = String(payment.discordServerId || '')
+                    .split(/[\s,]+/)
+                    .map(id => id.trim())
+                    .filter(id => /^\d{17,20}$/.test(id))
+                    .slice(0, 3);
+
+                for (const targetServerId of serverIds) {
+                    const serverSettings = await monetizationService.getServerSettings(targetServerId);
+                    if (serverSettings.premiumSource === 'manual') continue;
+                    const currentExpiry = serverSettings.exemptUntil ? new Date(serverSettings.exemptUntil).getTime() : 0;
+                    const baseDays = Math.max(1, durationDays - 1);
+                    const newExpiryMs = currentExpiry > Date.now()
+                        ? Math.max(Date.now() + durationDays * ONE_DAY_MS, currentExpiry + baseDays * ONE_DAY_MS)
+                        : Date.now() + durationDays * ONE_DAY_MS;
+                    serverSettings.isExempt = true;
+                    serverSettings.isRestricted = false;
+                    serverSettings.premiumSource = 'gumroad';
+                    serverSettings.exemptUntil = new Date(newExpiryMs);
+                    await monetizationService.updateServerSettings(targetServerId, serverSettings);
+                }
+
+                payment.gumroadSaleId = latestSaleId;
+                payment.processedSaleIds = [...new Set([...(payment.processedSaleIds || []), latestSaleId])];
+                changed = true;
+            }
+        }
+
+        if (!payment.gumroadManageUrl) {
+            payment.gumroadManageUrl = resolveGumroadManageUrl(payment, subscriptionId);
+            changed = true;
+        }
+
+        payment.gumroadLastVerifiedAt = new Date();
+        if (changed) {
+            await payment.save();
+        } else {
+            await payment.updateOne({ $set: { gumroadLastVerifiedAt: payment.gumroadLastVerifiedAt } });
+        }
+
+        return {
+            payment,
+            state: { status: rawStatus, isEnded, isCancelled, isAlive, cancelledAt: cancelledAtRaw }
+        };
+    } catch (err) {
+        console.warn('[Gumroad Sync] Subscriber sync warning:', err?.response?.status || err?.message || err);
+        return { payment, state: null };
+    }
+}
+
+/**
+ * Periodic reconciliation pass across all active/cancelled Gumroad subscriptions.
+ */
+async function runGumroadSyncPass() {
+    if (!String(process.env.GUMROAD_ACCESS_TOKEN || '').trim()) {
+        return { skipped: true, reason: 'GUMROAD_ACCESS_TOKEN not configured' };
+    }
+
+    const activePayments = await Payment.find({
+        planName: 'Gumroad',
+        gumroadSubscriptionId: { $exists: true, $ne: '' },
+        status: { $in: ['active', 'cancelled'] }
+    }).sort({ updatedAt: -1 }).limit(200);
+
+    let syncedCount = 0;
+    for (const payment of activePayments) {
+        await syncGumroadPaymentWithApi(payment);
+        syncedCount += 1;
+    }
+    return { skipped: false, syncedCount };
+}
+
 module.exports = {
     getPayments,
     getPaymentStats,
@@ -749,5 +936,8 @@ module.exports = {
     createPaymentFromBody,
     updatePaymentStatusFromBody,
     handleGumroadWebhook,
+    resolveGumroadManageUrl,
+    syncGumroadPaymentWithApi,
+    runGumroadSyncPass,
     parsePostData
 };
