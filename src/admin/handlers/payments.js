@@ -927,6 +927,104 @@ async function runGumroadSyncPass() {
     return { skipped: false, syncedCount };
 }
 
+/**
+ * Fallback discovery: query Gumroad API v2 /sales when a webhook Ping wasn't received
+ * (e.g. if Gumroad's global Ping URL is pointed at another product).
+ */
+async function discoverAndActivateGumroadSaleForUser(userId, serverId = '') {
+    const accessToken = String(process.env.GUMROAD_ACCESS_TOKEN || '').trim();
+    if (!accessToken || (!userId && !serverId)) {
+        return null;
+    }
+
+    try {
+        const axios = require('axios');
+        const resp = await axios.get('https://api.gumroad.com/v2/sales', {
+            headers: { Authorization: `Bearer ${accessToken}` },
+            timeout: 7000
+        });
+        const sales = Array.isArray(resp?.data?.sales) ? resp.data.sales : [];
+        const expectedProductId = String(process.env.GUMROAD_PRODUCT_ID || '').trim();
+
+        for (const sale of sales) {
+            if (!sale || sale.refunded || sale.disputed) continue;
+
+            const saleProductIds = [
+                sale.product_id,
+                sale.short_product_id,
+                sale.product_permalink
+            ].map(v => String(v || '').trim()).filter(Boolean);
+            const productMatches = expectedProductId
+                ? saleProductIds.includes(expectedProductId)
+                : String(sale.product_name || '').toLowerCase().includes('air translator');
+            if (!productMatches) continue;
+
+            const saleUserId = extractGumroadField(sale, [
+                'Discord User ID',
+                'discord_user_id',
+                'Discord ID',
+                'userId',
+                'user_id'
+            ]);
+            const serverCandidates = [
+                extractGumroadField(sale, ['Discord Server ID 1', 'Discord Server ID', 'discord_server_id', 'Server ID', 'serverId', 'server_id', 'guildId']),
+                extractGumroadField(sale, ['Discord Server ID 2 (Optional)', 'Discord Server ID 2', 'serverId2', 'server_id_2']),
+                extractGumroadField(sale, ['Discord Server ID 3 (Optional)', 'Discord Server ID 3', 'serverId3', 'server_id_3'])
+            ];
+            const saleServerIds = [...new Set(
+                serverCandidates
+                    .flatMap(val => String(val || '').split(/[\s,]+/))
+                    .map(id => id.trim())
+                    .filter(id => /^\d{17,20}$/.test(id))
+            )].slice(0, 3);
+
+            const matchesUser = Boolean(userId && saleUserId === String(userId));
+            const matchesServer = Boolean(serverId && saleServerIds.includes(String(serverId)));
+            if (!matchesUser && !matchesServer) continue;
+
+            const syntheticData = {
+                seller_id: process.env.GUMROAD_SELLER_ID || sale.seller_id || '',
+                product_id: sale.product_id || expectedProductId,
+                short_product_id: sale.short_product_id || '',
+                product_permalink: sale.product_permalink || '',
+                product_name: sale.product_name || 'Air Translator',
+                sale_id: sale.id || '',
+                subscription_id: sale.subscription_id || '',
+                price: sale.price,
+                formatted_total_price: sale.formatted_total_price || '',
+                recurrence: sale.subscription_duration || sale.recurrence || '',
+                variants: sale.variants_and_quantity || (sale.variants ? JSON.stringify(sale.variants) : ''),
+                email: sale.email || '',
+                full_name: sale.full_name || '',
+                custom_fields: sale.custom_fields || {},
+                url_params: sale.url_params || {},
+                subscription_manage_url: sale.subscription_id
+                    ? `https://app.gumroad.com/subscriptions/${encodeURIComponent(sale.subscription_id)}/manage`
+                    : '',
+                resource_name: sale.ended ? 'subscription_ended' : (sale.cancelled ? 'subscription_cancelled' : 'sale')
+            };
+
+            let statusCode = 200;
+            const captureRes = {
+                writeHead(code) { statusCode = code; },
+                end() {}
+            };
+            await handleGumroadWebhook(syntheticData, captureRes);
+
+            if (statusCode === 200) {
+                const paymentId = sale.subscription_id
+                    ? `gumroad_sub_${sale.subscription_id}`
+                    : `gumroad_sale_${sale.id}`;
+                return await Payment.findOne({ paymentId });
+            }
+        }
+        return null;
+    } catch (err) {
+        console.warn('[Gumroad Discovery] Sales API lookup warning:', err?.response?.status || err?.message || err);
+        return null;
+    }
+}
+
 module.exports = {
     getPayments,
     getPaymentStats,
@@ -938,6 +1036,7 @@ module.exports = {
     handleGumroadWebhook,
     resolveGumroadManageUrl,
     syncGumroadPaymentWithApi,
+    discoverAndActivateGumroadSaleForUser,
     runGumroadSyncPass,
     parsePostData
 };

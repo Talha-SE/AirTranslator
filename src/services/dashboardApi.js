@@ -1573,9 +1573,12 @@ router.get('/premium/gumroad-subscription', async (req, res) => {
 
     const Payment = require('../models/Payment');
     const Server = require('../models/Server');
-    const { syncGumroadPaymentWithApi } = require('../admin/handlers/payments');
+    const { discoverAndActivateGumroadSaleForUser } = require('../admin/handlers/payments');
     const userId = String(session.user.id);
-    const payment = await findUserGumroadPayment(Payment, userId, req.query.serverId);
+    let payment = await findUserGumroadPayment(Payment, userId, req.query.serverId);
+    if (!payment) {
+      payment = await discoverAndActivateGumroadSaleForUser(userId, req.query.serverId);
+    }
 
     const payload = await buildGumroadSubscriptionPayload(payment, Server);
     res.json(payload);
@@ -1652,11 +1655,14 @@ router.post('/premium/gumroad-sync', async (req, res) => {
 
     const Payment = require('../models/Payment');
     const Server = require('../models/Server');
-    const { syncGumroadPaymentWithApi } = require('../admin/handlers/payments');
+    const { syncGumroadPaymentWithApi, discoverAndActivateGumroadSaleForUser } = require('../admin/handlers/payments');
     const userId = String(session.user.id);
     const requestedServerId = req.body?.serverId || req.query.serverId || '';
 
     let payment = await findUserGumroadPayment(Payment, userId, requestedServerId);
+    if (!payment) {
+      payment = await discoverAndActivateGumroadSaleForUser(userId, requestedServerId);
+    }
     if (!payment) {
       return res.json({
         ok: true,
