@@ -406,11 +406,11 @@ function buildVoiceControlCard({
     const selectedModel = VOICE_MODEL_OPTIONS.find((m) => m.id === resolvedModelId) || VOICE_MODEL_OPTIONS[0];
 
     const accentColor = isStopped ? 0x64748B : (isPaused ? 0xF59E0B : 0x22C55E);
-    const statusHeader = isStopped
-        ? `⏹️ <#${voiceChannelId}>`
+    const statusLine = isStopped
+        ? `⏹️ Ended • <#${voiceChannelId}>`
         : isPaused
-            ? `⏸️ <#${voiceChannelId}>`
-            : `🟢 <#${voiceChannelId}>`;
+            ? `⏸️ Paused • <#${voiceChannelId}>`
+            : `🟢 Active • <#${voiceChannelId}>`;
 
     const pauseButton = isStopped
         ? {
@@ -446,7 +446,7 @@ function buildVoiceControlCard({
                         components: [
                             {
                                 type: TYPE_TEXT_DISPLAY,
-                                content: `${statusHeader}\n\`${selectedModel.label}\``,
+                                content: `### Voice Call Translation\n${statusLine}`,
                             },
                         ],
                         accessory: pauseButton,
