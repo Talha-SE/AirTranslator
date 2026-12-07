@@ -939,15 +939,17 @@ async function discoverAndActivateGumroadSaleForUser(userId, serverId = '') {
 
     try {
         const axios = require('axios');
+        const expectedProductId = String(process.env.GUMROAD_PRODUCT_ID || '').trim();
+        const apiProductId = expectedProductId.length >= 16 ? expectedProductId : '';
         const resp = await axios.get('https://api.gumroad.com/v2/sales', {
             headers: { Authorization: `Bearer ${accessToken}` },
+            params: apiProductId ? { product_id: apiProductId } : undefined,
             timeout: 7000
         });
         const sales = Array.isArray(resp?.data?.sales) ? resp.data.sales : [];
-        const expectedProductId = String(process.env.GUMROAD_PRODUCT_ID || '').trim();
 
         for (const sale of sales) {
-            if (!sale || sale.refunded || sale.disputed) continue;
+            if (!sale || sale.refunded || sale.disputed || sale.ended) continue;
 
             const saleProductIds = [
                 sale.product_id,
@@ -1015,7 +1017,12 @@ async function discoverAndActivateGumroadSaleForUser(userId, serverId = '') {
                 const paymentId = sale.subscription_id
                     ? `gumroad_sub_${sale.subscription_id}`
                     : `gumroad_sale_${sale.id}`;
-                return await Payment.findOne({ paymentId });
+                const savedPayment = await Payment.findOne({ paymentId });
+                if (savedPayment && savedPayment.gumroadSubscriptionId) {
+                    const synced = await syncGumroadPaymentWithApi(savedPayment);
+                    return synced.payment;
+                }
+                return savedPayment;
             }
         }
         return null;
