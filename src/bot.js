@@ -1017,11 +1017,12 @@ client.on(Events.InteractionCreate, async interaction => {
                 const voiceCallTranslationService = require('./services/voiceCallTranslationService');
                 const { buildVoiceControlCard } = require('./utils/translationCardBuilder');
 
-                const vctSettings = await VoiceCallTranslation.findOne({ guildId }).lean();
                 const status = voiceCallTranslationService.getTranslationStatus(guildId);
 
                 if (!status?.active) {
-                    await interaction.update(buildVoiceControlCard({
+                    await interaction.deferUpdate();
+                    const vctSettings = await VoiceCallTranslation.findOne({ guildId }).lean();
+                    await interaction.editReply(buildVoiceControlCard({
                         guildId,
                         voiceChannelId: vctSettings?.voiceChannelId || interaction.channelId,
                         modelId: vctSettings?.model,
@@ -1039,9 +1040,10 @@ client.on(Events.InteractionCreate, async interaction => {
                     return;
                 }
 
+                await interaction.deferUpdate();
                 const currentlyPaused = voiceCallTranslationService.isPaused(guildId);
                 const res = await voiceCallTranslationService.setPaused(guildId, !currentlyPaused, interaction.client);
-                await interaction.update(buildVoiceControlCard({
+                await interaction.editReply(buildVoiceControlCard({
                     guildId,
                     voiceChannelId: status.voiceChannelId,
                     modelId: status.modelId,
@@ -1711,11 +1713,19 @@ client.on(Events.InteractionCreate, async interaction => {
                 flags: MessageFlags.Ephemeral
             });
         } catch (e) {
+            logger.error('[Button] Error handling button interaction:', { customId: interaction.customId, error: e?.message || e });
             try {
-                await interaction.reply({
-                    content: '❌ Failed to process your request. Please try again later.',
-                    flags: MessageFlags.Ephemeral
-                });
+                if (interaction.replied || interaction.deferred) {
+                    await interaction.followUp({
+                        content: '❌ Failed to process your request. Please try again later.',
+                        flags: MessageFlags.Ephemeral
+                    });
+                } else {
+                    await interaction.reply({
+                        content: '❌ Failed to process your request. Please try again later.',
+                        flags: MessageFlags.Ephemeral
+                    });
+                }
             } catch {}
         }
     } else if (interaction.isStringSelectMenu()) {

@@ -14,6 +14,7 @@ const FLAGS_COMPONENTS_V2 = 32768; // 1 << 15 = IS_COMPONENTS_V2
 const TYPE_ACTION_ROW = 1;
 const TYPE_BUTTON = 2;
 const TYPE_STRING_SELECT = 3;
+const TYPE_SECTION = 9;
 const TYPE_TEXT_DISPLAY = 10;
 const TYPE_SEPARATOR = 14;
 const TYPE_CONTAINER = 17;
@@ -355,26 +356,22 @@ const VOICE_MODEL_OPTIONS = [
     {
         id: 'gemini-4-live-translate',
         label: 'Voice Live 4 (Instant)',
-        description: '⭐ Recommended • ⚡ <2s',
-        emoji: '⚡',
+        description: 'Recommended • Ultra-low latency',
     },
     {
         id: 'gemini-3.5-live-translate-preview',
         label: 'Voice Live 3.5 (Instant)',
-        description: '⚡ Continuous Stream',
-        emoji: '⚡',
+        description: 'Continuous real-time stream',
     },
     {
         id: 'gemini-3.1-flash-live-preview',
         label: 'Voice Live 3.1 (Batch)',
-        description: '🔄 Turn-based',
-        emoji: '🔄',
+        description: 'Turn-based translation',
     },
     {
         id: 'gemini-2.5-flash-native-audio-preview-12-2025',
         label: 'Voice Live 2.5 (Batch)',
-        description: '🎙️ Native Audio',
-        emoji: '🎙️',
+        description: 'Native audio batch',
     },
 ];
 
@@ -410,10 +407,10 @@ function buildVoiceControlCard({
 
     const accentColor = isStopped ? 0x64748B : (isPaused ? 0xF59E0B : 0x22C55E);
     const statusHeader = isStopped
-        ? `⏹️ 🎙️ <#${voiceChannelId}>`
+        ? `⏹️ <#${voiceChannelId}>`
         : isPaused
-            ? `⏸️ 🔇 <#${voiceChannelId}>`
-            : `🟢 🎙️ <#${voiceChannelId}>`;
+            ? `⏸️ <#${voiceChannelId}>`
+            : `🟢 <#${voiceChannelId}>`;
 
     const pauseButton = isStopped
         ? {
@@ -445,8 +442,14 @@ function buildVoiceControlCard({
                 accent_color: accentColor,
                 components: [
                     {
-                        type: TYPE_TEXT_DISPLAY,
-                        content: `${statusHeader}\n🤖 **${selectedModel.label}**`,
+                        type: TYPE_SECTION,
+                        components: [
+                            {
+                                type: TYPE_TEXT_DISPLAY,
+                                content: `${statusHeader}\n\`${selectedModel.label}\``,
+                            },
+                        ],
+                        accessory: pauseButton,
                     },
                     {
                         type: TYPE_SEPARATOR,
@@ -459,21 +462,16 @@ function buildVoiceControlCard({
                             {
                                 type: TYPE_STRING_SELECT,
                                 custom_id: `vct_card_model:${guildId}`,
-                                placeholder: `🤖 ${selectedModel.label}`,
+                                placeholder: selectedModel.label,
                                 disabled: isStopped,
                                 options: VOICE_MODEL_OPTIONS.map((m) => ({
                                     label: m.label,
                                     value: m.id,
                                     description: m.description,
-                                    emoji: { name: m.emoji },
                                     default: m.id === resolvedModelId,
                                 })),
                             },
                         ],
-                    },
-                    {
-                        type: TYPE_ACTION_ROW,
-                        components: [pauseButton],
                     },
                 ],
             },
