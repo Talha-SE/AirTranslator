@@ -4,7 +4,8 @@ module.exports = {
   data: new ContextMenuCommandBuilder()
     .setName('Personal Buddy • Set Languages')
     .setType(ApplicationCommandType.User)
-    .setDMPermission(true),
+    .setContexts(0, 1, 2)
+    .setIntegrationTypes(0, 1),
 
   async execute(interaction) {
     try {

@@ -32,7 +32,10 @@ module.exports = {
             // Defer the reply — translation may take a moment
             await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
-            const targetLanguages = personalSettings.languages || ['korean', 'spanish', 'english'];
+            const targetLanguages = (personalSettings.targetLanguages && personalSettings.targetLanguages.length > 0)
+                ? personalSettings.targetLanguages
+                : ['korean', 'spanish', 'english'];
+            const deliveryMode = personalSettings.deliveryMode === 'dm' ? 'dm' : 'ephemeral';
 
             // Get message content
             const hasTextContent = message.content && message.content.trim().length > 0;
@@ -71,20 +74,16 @@ module.exports = {
                 `${getLanguageFlag(t.lang)} **${getLanguageDisplayName(t.lang)}**\n${t.text.length > 1500 ? t.text.substring(0, 1497) + '...' : t.text}`
             ).join('\n\n');
 
-            // Send to user's DM (clean message)
-            try {
-                await interaction.user.send({
-                    content: translationLines
-                });
-                await interaction.editReply({
-                    content: `✅ Translation sent to your DMs!`
-                });
-            } catch (dmErr) {
-                // DMs disabled — show in ephemeral reply instead
-                console.warn(`Cannot DM ${interaction.user.username}:`, dmErr.message);
-                await interaction.editReply({
-                    content: translationLines
-                });
+            if (deliveryMode === 'dm') {
+                try {
+                    await interaction.user.send({ content: translationLines });
+                    await interaction.editReply({ content: '✅ Translation sent to your DMs!' });
+                } catch (dmErr) {
+                    console.warn('Cannot DM user:', interaction.user.username, dmErr.message);
+                    await interaction.editReply({ content: translationLines });
+                }
+            } else {
+                await interaction.editReply({ content: translationLines });
             }
 
             // Record translation

@@ -6,7 +6,8 @@ module.exports = {
   data: new ContextMenuCommandBuilder()
     .setName('Translate to My DMs')
     .setType(ApplicationCommandType.Message)
-    .setDMPermission(true),
+    .setContexts(0, 1, 2)
+    .setIntegrationTypes(0, 1),
 
   /**
    * @param {import('discord.js').MessageContextMenuCommandInteraction} interaction

@@ -15,6 +15,7 @@ const {
   updateServerSetup,
   deleteServerSetup,
   getPersonalTranslationSettings,
+  getPersonalTranslationProfile,
   togglePersonalTranslation,
   getFeedbackSettings,
   hasSubmittedFeedback,
@@ -1254,13 +1255,50 @@ router.post('/feedback/submit', verifySession, async (req, res) => {
   }
 });
 
-// Get personal buddy settings
+// Get personal buddy settings (session-authenticated)
+router.get('/personalbuddy', verifySession, async (req, res) => {
+  try {
+    const userId = req.userSession.user.id;
+    const settings = await getPersonalTranslationProfile(userId);
+
+    res.json(settings ? {
+      enabled: Boolean(settings.enabled),
+      targetLanguages: settings.targetLanguages || [],
+      deliveryMode: settings.deliveryMode || 'ephemeral',
+      translationCount: settings.translationCount || 0
+    } : { enabled: false, targetLanguages: [], deliveryMode: 'ephemeral', translationCount: 0 });
+  } catch (error) {
+    console.error('Error fetching personal buddy settings:', error);
+    res.status(500).json({ error: 'Failed to fetch settings' });
+  }
+});
+
+// Update personal buddy settings (session-authenticated)
+router.post('/personalbuddy', verifySession, async (req, res) => {
+  try {
+    const userId = req.userSession.user.id;
+    const { enabled, languages, deliveryMode } = req.body;
+
+    await togglePersonalTranslation(userId, enabled, languages, deliveryMode);
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Error updating personal buddy:', error);
+    res.status(500).json({ error: 'Failed to update settings' });
+  }
+});
+
+// Get personal buddy settings (by userId)
 router.get('/personalbuddy/:userId', async (req, res) => {
   try {
     const { userId } = req.params;
-    const settings = await getPersonalTranslationSettings(userId);
+    const settings = await getPersonalTranslationProfile(userId);
 
-    res.json(settings || { enabled: false, targetLanguages: [] });
+    res.json(settings ? {
+      enabled: Boolean(settings.enabled),
+      targetLanguages: settings.targetLanguages || [],
+      deliveryMode: settings.deliveryMode || 'ephemeral',
+      translationCount: settings.translationCount || 0
+    } : { enabled: false, targetLanguages: [], deliveryMode: 'ephemeral', translationCount: 0 });
   } catch (error) {
     console.error('Error fetching personal buddy settings:', error);
     res.status(500).json({ error: 'Failed to fetch settings' });
@@ -1271,9 +1309,9 @@ router.get('/personalbuddy/:userId', async (req, res) => {
 router.post('/personalbuddy/:userId', async (req, res) => {
   try {
     const { userId } = req.params;
-    const { enabled, languages } = req.body;
+    const { enabled, languages, deliveryMode } = req.body;
 
-    await togglePersonalTranslation(userId, enabled, languages);
+    await togglePersonalTranslation(userId, enabled, languages, deliveryMode);
     res.json({ success: true });
   } catch (error) {
     console.error('Error updating personal buddy:', error);
@@ -1437,6 +1475,160 @@ router.post('/vote/confirm', async (req, res) => {
   }
 });
 
+// Shared helpers for Gumroad subscription lookup, live API v2 sync, and response shaping
+function parseGumroadServerIds(rawServerId) {
+  return [...new Set(
+    String(rawServerId || '')
+      .split(/[\s,]+/)
+      .map(id => id.trim())
+      .filter(id => /^\d{17,20}$/.test(id))
+  )].slice(0, 3);
+}
+
+async function findUserGumroadPayment(Payment, userId, requestedServerId = '') {
+  const cleanServerId = String(requestedServerId || '').trim();
+  const validServerId = /^\d{17,20}$/.test(cleanServerId) ? cleanServerId : '';
+  return Payment.findOne({
+    planName: 'Gumroad',
+    $or: [
+      { discordUserId: userId },
+      ...(validServerId ? [{ discordServerId: { $regex: `(^|[\\s,])${validServerId}([\\s,]|$)` } }] : [])
+    ],
+    status: { $in: ['active', 'cancelled'] }
+  }).sort({ updatedAt: -1 });
+}
+
+async function syncGumroadPaymentWithApi(payment) {
+  const accessToken = String(process.env.GUMROAD_ACCESS_TOKEN || '').trim();
+  const subscriptionId = String(payment?.gumroadSubscriptionId || '').trim();
+  if (!accessToken || !subscriptionId || !payment) {
+    return { payment, state: null };
+  }
+
+  try {
+    const axios = require('axios');
+    const resp = await axios.get(
+      `https://api.gumroad.com/v2/subscribers/${encodeURIComponent(subscriptionId)}`,
+      {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        timeout: 6000
+      }
+    );
+    const sub = resp?.data?.subscriber;
+    if (!sub) return { payment, state: null };
+
+    const rawStatus = String(sub.status || '').trim().toLowerCase();
+    const cancelledAtRaw = sub.cancelled_at || sub.user_requested_cancellation_at || null;
+    const isEnded = rawStatus === 'ended' || rawStatus === 'failed_payment' || Boolean(sub.ended_at);
+    const isCancelled = !isEnded && (
+      rawStatus === 'cancelled' ||
+      rawStatus === 'canceled' ||
+      rawStatus === 'pending_cancellation' ||
+      Boolean(cancelledAtRaw)
+    );
+    const isAlive = rawStatus === 'alive' && !isCancelled && !isEnded;
+
+    let changed = false;
+    if (isEnded && payment.status !== 'expired') {
+      payment.status = 'expired';
+      if (cancelledAtRaw && !payment.cancelledAt) {
+        payment.cancelledAt = new Date(cancelledAtRaw);
+      }
+      changed = true;
+    } else if (isCancelled && payment.status !== 'cancelled') {
+      payment.status = 'cancelled';
+      payment.cancelledAt = cancelledAtRaw ? new Date(cancelledAtRaw) : (payment.cancelledAt || new Date());
+      changed = true;
+    } else if (isAlive && payment.status !== 'active') {
+      payment.status = 'active';
+      payment.cancelledAt = null;
+      changed = true;
+    }
+
+    if (!payment.gumroadManageUrl) {
+      const { resolveGumroadManageUrl } = require('../admin/handlers/payments');
+      payment.gumroadManageUrl = resolveGumroadManageUrl(payment, subscriptionId);
+      changed = true;
+    }
+
+    payment.gumroadLastVerifiedAt = new Date();
+    if (changed) {
+      await payment.save();
+    } else {
+      await payment.updateOne({ $set: { gumroadLastVerifiedAt: payment.gumroadLastVerifiedAt } });
+    }
+
+    return {
+      payment,
+      state: { status: rawStatus, isEnded, isCancelled, isAlive, cancelledAt: cancelledAtRaw }
+    };
+  } catch (err) {
+    console.warn('[BOT API] Gumroad subscriber sync warning:', err?.response?.status || err?.message || err);
+    return { payment, state: null };
+  }
+}
+
+async function buildGumroadSubscriptionPayload(payment, Server) {
+  const emptyPayload = {
+    hasActiveSubscription: false,
+    maxServers: 3,
+    serverIds: [],
+    remainingSlots: 0
+  };
+  if (!payment || payment.status === 'expired') {
+    return emptyPayload;
+  }
+
+  const { resolveGumroadManageUrl } = require('../admin/handlers/payments');
+  const serverIds = parseGumroadServerIds(payment.discordServerId);
+  let sharedExpiresAt = null;
+  let sharedJoinedAt = payment.paymentDate || payment.createdAt || new Date();
+
+  if (serverIds.length > 0) {
+    const serverDocs = await Server.find({ serverId: { $in: serverIds } }).lean();
+    for (const doc of serverDocs) {
+      if (doc?.monetization?.exemptUntil) {
+        const ts = new Date(doc.monetization.exemptUntil).getTime();
+        if (!sharedExpiresAt || ts > new Date(sharedExpiresAt).getTime()) {
+          sharedExpiresAt = new Date(doc.monetization.exemptUntil);
+        }
+      }
+      if (doc?.monetization?.premiumJoinedAt) {
+        sharedJoinedAt = new Date(doc.monetization.premiumJoinedAt);
+      }
+    }
+  }
+
+  if (!sharedExpiresAt && payment.durationDays) {
+    sharedExpiresAt = new Date(new Date(sharedJoinedAt).getTime() + payment.durationDays * 24 * 60 * 60 * 1000);
+  }
+
+  const isStillValid = sharedExpiresAt ? sharedExpiresAt.getTime() > Date.now() : true;
+  if (!isStillValid) {
+    return emptyPayload;
+  }
+
+  return {
+    hasActiveSubscription: true,
+    paymentId: payment.paymentId,
+    gumroadSubscriptionId: payment.gumroadSubscriptionId || '',
+    manageUrl: resolveGumroadManageUrl(payment),
+    planName: payment.planName,
+    tierName: payment.tierName || (['$7', '$20', '$40', '$80', '$150'].includes(payment.price) ? 'Starter Plan – 3 Servers' : 'Lite Plan – 3 Servers'),
+    planType: payment.planType,
+    price: payment.price,
+    status: payment.status,
+    autoRenewEnabled: payment.status !== 'cancelled',
+    cancelledAt: payment.cancelledAt || null,
+    durationDays: payment.durationDays,
+    maxServers: 3,
+    serverIds,
+    remainingSlots: Math.max(0, 3 - serverIds.length),
+    premiumJoinedAt: sharedJoinedAt,
+    expiresAt: sharedExpiresAt
+  };
+}
+
 // Get active Gumroad subscription & remaining server slots for the logged-in user
 router.get('/premium/gumroad-subscription', async (req, res) => {
   try {
@@ -1449,74 +1641,105 @@ router.get('/premium/gumroad-subscription', async (req, res) => {
     const Payment = require('../models/Payment');
     const Server = require('../models/Server');
     const userId = String(session.user.id);
-    const requestedServerId = String(req.query.serverId || '').trim();
-    const validServerId = /^\d{17,20}$/.test(requestedServerId) ? requestedServerId : '';
+    const payment = await findUserGumroadPayment(Payment, userId, req.query.serverId);
 
-    const payment = await Payment.findOne({
-      planName: 'Gumroad',
-      $or: [
-        { discordUserId: userId },
-        ...(validServerId ? [{ discordServerId: { $regex: `(^|[\\s,])${validServerId}([\\s,]|$)` } }] : [])
-      ],
-      status: { $in: ['active', 'cancelled'] }
-    }).sort({ updatedAt: -1 }).lean();
-
-    if (!payment) {
-      return res.json({ hasActiveSubscription: false, maxServers: 3, serverIds: [], remainingSlots: 0 });
-    }
-
-    const serverIds = [...new Set(
-      String(payment.discordServerId || '')
-        .split(/[\s,]+/)
-        .map(id => id.trim())
-        .filter(id => /^\d{17,20}$/.test(id))
-    )].slice(0, 3);
-
-    let sharedExpiresAt = null;
-    let sharedJoinedAt = payment.paymentDate || payment.createdAt || new Date();
-
-    if (serverIds.length > 0) {
-      const serverDocs = await Server.find({ serverId: { $in: serverIds } }).lean();
-      for (const doc of serverDocs) {
-        if (doc?.monetization?.exemptUntil) {
-          const ts = new Date(doc.monetization.exemptUntil).getTime();
-          if (!sharedExpiresAt || ts > new Date(sharedExpiresAt).getTime()) {
-            sharedExpiresAt = new Date(doc.monetization.exemptUntil);
-          }
-        }
-        if (doc?.monetization?.premiumJoinedAt) {
-          sharedJoinedAt = new Date(doc.monetization.premiumJoinedAt);
-        }
-      }
-    }
-
-    if (!sharedExpiresAt && payment.durationDays) {
-      sharedExpiresAt = new Date(new Date(sharedJoinedAt).getTime() + payment.durationDays * 24 * 60 * 60 * 1000);
-    }
-
-    const isStillValid = sharedExpiresAt ? sharedExpiresAt.getTime() > Date.now() : true;
-    if (!isStillValid) {
-      return res.json({ hasActiveSubscription: false, maxServers: 3, serverIds: [], remainingSlots: 0 });
-    }
-
-    res.json({
-      hasActiveSubscription: true,
-      paymentId: payment.paymentId,
-      planName: payment.planName,
-      tierName: payment.tierName || (['$7', '$20', '$40', '$80', '$150'].includes(payment.price) ? 'Starter Plan – 3 Servers' : 'Lite Plan – 3 Servers'),
-      planType: payment.planType,
-      price: payment.price,
-      status: payment.status,
-      durationDays: payment.durationDays,
-      maxServers: 3,
-      serverIds,
-      remainingSlots: Math.max(0, 3 - serverIds.length),
-      premiumJoinedAt: sharedJoinedAt,
-      expiresAt: sharedExpiresAt
-    });
+    const payload = await buildGumroadSubscriptionPayload(payment, Server);
+    res.json(payload);
   } catch (error) {
     console.error('[BOT API] Error fetching Gumroad subscription:', error);
     res.status(500).json({ error: 'Failed to fetch Gumroad subscription' });
+  }
+});
+
+// Self-service Gumroad subscription cancellation check & manage URL resolution
+router.post('/premium/gumroad-cancel', async (req, res) => {
+  try {
+    const sessionId = req.headers['x-session-id'];
+    const session = sessionId ? sessions.get(sessionId) : null;
+    if (!session || session.expiresAt < Date.now() || !session.user?.id) {
+      return res.status(401).json({ error: 'Not authenticated' });
+    }
+
+    const Payment = require('../models/Payment');
+    const Server = require('../models/Server');
+    const { resolveGumroadManageUrl } = require('../admin/handlers/payments');
+    const userId = String(session.user.id);
+    const requestedServerId = req.body?.serverId || req.query.serverId || '';
+
+    let payment = await findUserGumroadPayment(Payment, userId, requestedServerId);
+    if (!payment) {
+      return res.status(404).json({ error: 'No active Gumroad subscription found for your account.' });
+    }
+
+    const syncResult = await syncGumroadPaymentWithApi(payment);
+    payment = syncResult.payment;
+
+    const payload = await buildGumroadSubscriptionPayload(payment, Server);
+    const manageUrl = payload.manageUrl || resolveGumroadManageUrl(payment);
+    const isCancelledOrEnded = payment.status === 'cancelled' || payment.status === 'expired' ||
+      Boolean(syncResult.state?.isCancelled || syncResult.state?.isEnded);
+
+    if (isCancelledOrEnded) {
+      return res.json({
+        ok: true,
+        canceled: true,
+        requiresGumroadPortalCancel: false,
+        manageUrl,
+        ...payload,
+        message: payload.hasActiveSubscription
+          ? 'Your Gumroad subscription is cancelled. Your servers will keep Premium access until the end of your current billing period.'
+          : 'Your Gumroad subscription has ended.'
+      });
+    }
+
+    // Gumroad does not expose a subscriber-cancel DELETE endpoint; direct the user to Gumroad's manage portal.
+    return res.json({
+      ok: true,
+      canceled: false,
+      requiresGumroadPortalCancel: true,
+      manageUrl,
+      ...payload,
+      message: 'Please confirm cancellation on the Gumroad page that opened. Your dashboard will update automatically once Gumroad confirms.'
+    });
+  } catch (error) {
+    console.error('[BOT API] Error handling Gumroad cancel request:', error);
+    res.status(500).json({ error: 'Failed to process Gumroad cancellation request' });
+  }
+});
+
+// On-demand sync of Gumroad subscription status (used by frontend auto-sync watcher)
+router.post('/premium/gumroad-sync', async (req, res) => {
+  try {
+    const sessionId = req.headers['x-session-id'];
+    const session = sessionId ? sessions.get(sessionId) : null;
+    if (!session || session.expiresAt < Date.now() || !session.user?.id) {
+      return res.status(401).json({ error: 'Not authenticated' });
+    }
+
+    const Payment = require('../models/Payment');
+    const Server = require('../models/Server');
+    const userId = String(session.user.id);
+    const requestedServerId = req.body?.serverId || req.query.serverId || '';
+
+    let payment = await findUserGumroadPayment(Payment, userId, requestedServerId);
+    if (!payment) {
+      return res.json({
+        ok: true,
+        hasActiveSubscription: false,
+        maxServers: 3,
+        serverIds: [],
+        remainingSlots: 0
+      });
+    }
+
+    const syncResult = await syncGumroadPaymentWithApi(payment);
+    payment = syncResult.payment;
+
+    const payload = await buildGumroadSubscriptionPayload(payment, Server);
+    res.json({ ok: true, ...payload });
+  } catch (error) {
+    console.error('[BOT API] Error syncing Gumroad subscription:', error);
+    res.status(500).json({ error: 'Failed to sync Gumroad subscription status' });
   }
 });
 

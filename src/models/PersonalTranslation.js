@@ -15,6 +15,11 @@ const personalTranslationSchema = new mongoose.Schema({
         type: String,
         required: true
     }],
+    deliveryMode: {
+        type: String,
+        enum: ['ephemeral', 'dm'],
+        default: 'ephemeral'
+    },
     createdAt: {
         type: Date,
         default: Date.now

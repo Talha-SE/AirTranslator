@@ -5,7 +5,8 @@ module.exports = {
   data: new ContextMenuCommandBuilder()
     .setName('Personal Buddy • Disable')
     .setType(ApplicationCommandType.User)
-    .setDMPermission(true),
+    .setContexts(0, 1, 2)
+    .setIntegrationTypes(0, 1),
 
   async execute(interaction) {
     try {

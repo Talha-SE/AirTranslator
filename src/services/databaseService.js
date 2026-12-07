@@ -1036,24 +1036,38 @@ const updateServerMonetization = async (serverId, monetizationSettings) => {
  * @param {Array} targetLanguages - Array of target languages
  * @returns {Promise<Boolean>} - True if successful, false otherwise
  */
-const togglePersonalTranslation = async (userId, enabled, targetLanguages = []) => {
+const togglePersonalTranslation = async (userId, enabled, targetLanguages = [], deliveryMode = null) => {
     try {
+        const validDeliveryMode = (deliveryMode === 'ephemeral' || deliveryMode === 'dm') ? deliveryMode : null;
         if (enabled) {
+            const update = {
+                enabled: true,
+                lastUsed: new Date()
+            };
+            if (Array.isArray(targetLanguages) && targetLanguages.length > 0) {
+                update.targetLanguages = targetLanguages;
+            }
+            if (validDeliveryMode) {
+                update.deliveryMode = validDeliveryMode;
+            }
             const personalTranslation = await PersonalTranslation.findOneAndUpdate(
                 { userId },
-                { 
-                    enabled: true, 
-                    targetLanguages,
-                    lastUsed: new Date()
+                {
+                    $set: update,
+                    $setOnInsert: validDeliveryMode ? {} : { deliveryMode: 'ephemeral' }
                 },
                 { upsert: true, new: true }
             );
             return !!personalTranslation;
         } else {
+            const update = { enabled: false };
+            if (validDeliveryMode) {
+                update.deliveryMode = validDeliveryMode;
+            }
             const result = await PersonalTranslation.findOneAndUpdate(
                 { userId },
-                { enabled: false },
-                { new: true }
+                { $set: update },
+                { upsert: true, new: true }
             );
             return !!result;
         }
@@ -1064,7 +1078,7 @@ const togglePersonalTranslation = async (userId, enabled, targetLanguages = []) 
 };
 
 /**
- * Get personal translation settings for a user
+ * Get personal translation settings for a user (enabled only)
  * @param {String} userId - The Discord user ID
  * @returns {Promise<Object|null>} - Personal translation settings or null
  */
@@ -1074,6 +1088,21 @@ const getPersonalTranslationSettings = async (userId) => {
         return settings;
     } catch (error) {
         console.error('Error getting personal translation settings:', error);
+        return null;
+    }
+};
+
+/**
+ * Get full personal translation profile for a user (including when disabled)
+ * @param {String} userId - The Discord user ID
+ * @returns {Promise<Object|null>}
+ */
+const getPersonalTranslationProfile = async (userId) => {
+    try {
+        const settings = await PersonalTranslation.findOne({ userId }).lean();
+        return settings;
+    } catch (error) {
+        console.error('Error getting personal translation profile:', error);
         return null;
     }
 };
@@ -1424,6 +1453,7 @@ module.exports = {
     getAllServers,
     togglePersonalTranslation,
     getPersonalTranslationSettings,
+    getPersonalTranslationProfile,
     recordPersonalTranslation,
     toggleTranslationStyle,
     shouldUseThreadTranslation,
