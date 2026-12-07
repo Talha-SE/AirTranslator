@@ -25,6 +25,7 @@ const {
 const STTSettings = require('../models/STTSettings');
 const VoiceCallTranslation = require('../models/VoiceCallTranslation');
 const voiceCallTranslationService = require('./voiceCallTranslationService');
+const { ensureResetIfExpired, FREE_MONTHLY_LIMIT_MINUTES } = require('../utils/vctQuota');
 const monetizationService = require('./monetizationService');
 const { normalizeLanguageCode } = require('../utils/flagMapping');
 
@@ -523,6 +524,7 @@ router.get('/servers/:serverId', async (req, res) => {
     // Fetch Voice Call Translation settings
     try {
       const voiceCallSettings = await VoiceCallTranslation.findOne({ guildId: serverId });
+      const quota = await ensureResetIfExpired(serverId, voiceCallSettings);
       if (voiceCallSettings) {
         serverData.voiceCallTranslation = voiceCallSettings.toObject ? voiceCallSettings.toObject() : voiceCallSettings;
         // Override isActive with real-time status
@@ -539,6 +541,10 @@ router.get('/servers/:serverId', async (req, res) => {
           voice: 'Aoede',
         };
       }
+      serverData.voiceCallTranslation.freeMonthlyLimitMinutes = FREE_MONTHLY_LIMIT_MINUTES;
+      serverData.voiceCallTranslation.monthlyMinutesUsed = quota.minutesUsed;
+      serverData.voiceCallTranslation.remainingMinutes = quota.remainingMinutes;
+      serverData.voiceCallTranslation.monthlyResetAt = quota.resetAt;
     } catch (err) {
       console.warn('Failed to fetch Voice Call Translation settings:', err);
       serverData.voiceCallTranslation = { enabled: false, isActive: false };
@@ -954,9 +960,10 @@ router.get('/servers/:serverId/voice-call-translation', async (req, res) => {
 
     // Add live status from active connections
     const liveStatus = voiceCallTranslationService.getTranslationStatus(serverId);
+    const quota = await ensureResetIfExpired(serverId, settings);
 
     const hasConfig = settings.voiceChannelId && settings.targetLanguage;
-    console.log(`[BOT API] 📋 Fetched VCT settings for ${serverId}: enabled=${settings.enabled}, configured=${hasConfig}, isPremium=${isPremium}, live=${liveStatus.active ? '🟢' : '🔴'}`);
+    console.log(`[BOT API] 📋 Fetched VCT settings for ${serverId}: enabled=${settings.enabled}, configured=${hasConfig}, isPremium=${isPremium}, remaining=${isPremium ? 'unlimited' : quota.remainingMinutes}, live=${liveStatus.active ? '🟢' : '🔴'}`);
 
     res.json({
       ...(settings.toObject ? settings.toObject() : settings),
@@ -964,6 +971,10 @@ router.get('/servers/:serverId/voice-call-translation', async (req, res) => {
       isPremium,
       isExpired: Boolean(isExpired),
       exemptUntil: serverDoc?.monetization?.exemptUntil || null,
+      freeMonthlyLimitMinutes: FREE_MONTHLY_LIMIT_MINUTES,
+      monthlyMinutesUsed: isPremium ? 0 : quota.minutesUsed,
+      remainingMinutes: isPremium ? null : quota.remainingMinutes,
+      monthlyResetAt: isPremium ? null : quota.resetAt,
     });
   } catch (error) {
     console.error(`[BOT API] ❌ Error fetching voice call translation settings for ${serverId}:`, error);
@@ -975,18 +986,6 @@ router.get('/servers/:serverId/voice-call-translation', async (req, res) => {
 router.post('/servers/:serverId/voice-call-translation', async (req, res) => {
   try {
     const { serverId } = req.params;
-    const serverDoc = await require('../models/Server').findOne({ serverId }).lean();
-    const isExempt = serverDoc?.monetization?.isExempt === true;
-    const isExpired = serverDoc?.monetization?.exemptUntil && new Date(serverDoc.monetization.exemptUntil).getTime() < Date.now();
-    const isPremium = isExempt && !isExpired;
-
-    if (!isPremium) {
-      return res.status(403).json({
-        error: isExpired
-          ? 'Voice Call Translation is paused because your server’s Premium subscription has expired. Please renew on Gumroad.'
-          : 'Voice Call Translation is an exclusive Premium feature. Please upgrade your server to enable it.'
-      });
-    }
 
     const {
       enabled,
@@ -1048,26 +1047,29 @@ router.post('/servers/:serverId/voice-call-translation/start', async (req, res) 
       return res.status(503).json({ error: 'Bot not ready' });
     }
 
-    // Premium gate — VCT requires premium (isExempt) and not expired
+    // Check premium status or free 30-min/30-day quota
     const serverDoc = await require('../models/Server').findOne({ serverId });
     const isExempt = serverDoc?.monetization?.isExempt === true;
     const isExpired = serverDoc?.monetization?.exemptUntil && new Date(serverDoc.monetization.exemptUntil).getTime() < Date.now();
     const isPremium = isExempt && !isExpired;
 
-    if (!isPremium) {
-      console.warn(`[BOT API] ⚠️ Voice call translation blocked — premium required (server: ${serverId}, user: ${username})`);
-      if (voiceCallTranslationService.isTranslationActive(serverId)) {
-        await voiceCallTranslationService.stopTranslation(serverId, client).catch(() => {});
-      }
-      return res.status(403).json({
-        error: isExpired
-          ? `Voice Call Translation is paused because this server’s Premium subscription has expired. Please renew at ${process.env.GUMROAD_URL || 'https://brevios.gumroad.com/l/airtranslator'}`
-          : `Voice Call Translation requires an active Premium subscription. Please upgrade at ${process.env.GUMROAD_URL || 'https://brevios.gumroad.com/l/airtranslator'}`
-      });
-    }
-
     // Get the saved settings
     let settings = await VoiceCallTranslation.findOne({ guildId: serverId });
+    let remainingMinutes = null;
+
+    if (!isPremium) {
+      const quota = await ensureResetIfExpired(serverId, settings);
+      remainingMinutes = quota.remainingMinutes;
+      if (remainingMinutes <= 0) {
+        if (voiceCallTranslationService.isTranslationActive(serverId)) {
+          await voiceCallTranslationService.stopTranslation(serverId, client).catch(() => {});
+        }
+        const resetLabel = quota.resetAt ? quota.resetAt.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : 'next cycle';
+        return res.status(403).json({
+          error: `Free server limit (${FREE_MONTHLY_LIMIT_MINUTES} min / 30 days) reached. Resets on ${resetLabel}, or upgrade to Premium for unlimited access.`
+        });
+      }
+    }
     if (!settings) {
       console.warn(`[BOT API] ⚠️ Voice call translation start failed - no settings saved (server: ${serverId}, user: ${username})`);
       return res.status(400).json({ error: 'Please save your translation settings first' });
@@ -1100,7 +1102,8 @@ router.post('/servers/:serverId/voice-call-translation/start', async (req, res) 
       settings.targetLanguage,
       settings.model || 'gemini-4-live-translate',
       client,
-      settings.voice || 'Aoede'
+      settings.voice || 'Aoede',
+      remainingMinutes
     );
 
     if (result.success) {
@@ -1475,7 +1478,7 @@ router.post('/vote/confirm', async (req, res) => {
   }
 });
 
-// Shared helpers for Gumroad subscription lookup, live API v2 sync, and response shaping
+// Shared helpers for Gumroad subscription lookup and response shaping
 function parseGumroadServerIds(rawServerId) {
   return [...new Set(
     String(rawServerId || '')
@@ -1496,76 +1499,6 @@ async function findUserGumroadPayment(Payment, userId, requestedServerId = '') {
     ],
     status: { $in: ['active', 'cancelled'] }
   }).sort({ updatedAt: -1 });
-}
-
-async function syncGumroadPaymentWithApi(payment) {
-  const accessToken = String(process.env.GUMROAD_ACCESS_TOKEN || '').trim();
-  const subscriptionId = String(payment?.gumroadSubscriptionId || '').trim();
-  if (!accessToken || !subscriptionId || !payment) {
-    return { payment, state: null };
-  }
-
-  try {
-    const axios = require('axios');
-    const resp = await axios.get(
-      `https://api.gumroad.com/v2/subscribers/${encodeURIComponent(subscriptionId)}`,
-      {
-        headers: { Authorization: `Bearer ${accessToken}` },
-        timeout: 6000
-      }
-    );
-    const sub = resp?.data?.subscriber;
-    if (!sub) return { payment, state: null };
-
-    const rawStatus = String(sub.status || '').trim().toLowerCase();
-    const cancelledAtRaw = sub.cancelled_at || sub.user_requested_cancellation_at || null;
-    const isEnded = rawStatus === 'ended' || rawStatus === 'failed_payment' || Boolean(sub.ended_at);
-    const isCancelled = !isEnded && (
-      rawStatus === 'cancelled' ||
-      rawStatus === 'canceled' ||
-      rawStatus === 'pending_cancellation' ||
-      Boolean(cancelledAtRaw)
-    );
-    const isAlive = rawStatus === 'alive' && !isCancelled && !isEnded;
-
-    let changed = false;
-    if (isEnded && payment.status !== 'expired') {
-      payment.status = 'expired';
-      if (cancelledAtRaw && !payment.cancelledAt) {
-        payment.cancelledAt = new Date(cancelledAtRaw);
-      }
-      changed = true;
-    } else if (isCancelled && payment.status !== 'cancelled') {
-      payment.status = 'cancelled';
-      payment.cancelledAt = cancelledAtRaw ? new Date(cancelledAtRaw) : (payment.cancelledAt || new Date());
-      changed = true;
-    } else if (isAlive && payment.status !== 'active') {
-      payment.status = 'active';
-      payment.cancelledAt = null;
-      changed = true;
-    }
-
-    if (!payment.gumroadManageUrl) {
-      const { resolveGumroadManageUrl } = require('../admin/handlers/payments');
-      payment.gumroadManageUrl = resolveGumroadManageUrl(payment, subscriptionId);
-      changed = true;
-    }
-
-    payment.gumroadLastVerifiedAt = new Date();
-    if (changed) {
-      await payment.save();
-    } else {
-      await payment.updateOne({ $set: { gumroadLastVerifiedAt: payment.gumroadLastVerifiedAt } });
-    }
-
-    return {
-      payment,
-      state: { status: rawStatus, isEnded, isCancelled, isAlive, cancelledAt: cancelledAtRaw }
-    };
-  } catch (err) {
-    console.warn('[BOT API] Gumroad subscriber sync warning:', err?.response?.status || err?.message || err);
-    return { payment, state: null };
-  }
 }
 
 async function buildGumroadSubscriptionPayload(payment, Server) {
@@ -1640,6 +1573,7 @@ router.get('/premium/gumroad-subscription', async (req, res) => {
 
     const Payment = require('../models/Payment');
     const Server = require('../models/Server');
+    const { syncGumroadPaymentWithApi } = require('../admin/handlers/payments');
     const userId = String(session.user.id);
     const payment = await findUserGumroadPayment(Payment, userId, req.query.serverId);
 
@@ -1662,7 +1596,7 @@ router.post('/premium/gumroad-cancel', async (req, res) => {
 
     const Payment = require('../models/Payment');
     const Server = require('../models/Server');
-    const { resolveGumroadManageUrl } = require('../admin/handlers/payments');
+    const { resolveGumroadManageUrl, syncGumroadPaymentWithApi } = require('../admin/handlers/payments');
     const userId = String(session.user.id);
     const requestedServerId = req.body?.serverId || req.query.serverId || '';
 
@@ -1718,6 +1652,7 @@ router.post('/premium/gumroad-sync', async (req, res) => {
 
     const Payment = require('../models/Payment');
     const Server = require('../models/Server');
+    const { syncGumroadPaymentWithApi } = require('../admin/handlers/payments');
     const userId = String(session.user.id);
     const requestedServerId = req.body?.serverId || req.query.serverId || '';
 
@@ -1754,6 +1689,7 @@ router.post('/premium/gumroad-servers', async (req, res) => {
 
     const Payment = require('../models/Payment');
     const Server = require('../models/Server');
+    const { syncGumroadPaymentWithApi } = require('../admin/handlers/payments');
     const monetizationService = require('./monetizationService');
     const userId = String(session.user.id);
 

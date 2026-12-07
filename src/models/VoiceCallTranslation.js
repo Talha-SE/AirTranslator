@@ -14,6 +14,8 @@ const voiceCallTranslationSchema = new mongoose.Schema({
   lastStoppedAt: { type: Date, default: null },
   dailyMinutesUsed: { type: Number, default: 0 },
   dailyUsageDate: { type: String, default: null },
+  monthlyMinutesUsed: { type: Number, default: 0 },
+  monthlyResetAt: { type: Date, default: null },
 }, { timestamps: true });
 
 module.exports = mongoose.model('VoiceCallTranslation', voiceCallTranslationSchema);

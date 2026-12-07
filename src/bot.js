@@ -750,9 +750,15 @@ client.on('voiceStateUpdate', async (oldState, newState) => {
             const isExpired = serverDoc?.monetization?.exemptUntil && new Date(serverDoc.monetization.exemptUntil).getTime() < Date.now();
             const isPremium = isExempt && !isExpired;
 
+            let freeRemainingMinutes = null;
             if (!isPremium) {
-                logger.info(`[VCT Auto-Join] 🚫 Server ${guild.id} (${guild.name}) is not Premium — skipping VCT auto-start`);
-                return;
+                const { ensureResetIfExpired } = require('./utils/vctQuota');
+                const quota = await ensureResetIfExpired(guild.id, vctSettings);
+                if (quota.remainingMinutes <= 0) {
+                    logger.info(`[VCT Auto-Join] ⏱️ Free server ${guild.id} (${guild.name}) has 0/30 min remaining this 30-day cycle — skipping VCT auto-start`);
+                    return;
+                }
+                freeRemainingMinutes = quota.remainingMinutes;
             }
 
             logger.info(`[VCT Auto-Join] 🎤 First user joined — auto-starting VCT in "${voiceChannel.name}" (${guild.name})`);
@@ -766,7 +772,7 @@ client.on('voiceStateUpdate', async (oldState, newState) => {
                 activeModelId,
                 client,
                 vctSettings.voice || 'Aoede',
-                null
+                freeRemainingMinutes
             );
 
             if (startResult?.success) {
@@ -815,9 +821,13 @@ setInterval(async () => {
                 const isPremium = isExempt && !isExpired;
 
                 if (!isPremium) {
-                    logger.warn(`[PeriodicCheck] 👑 Premium expired or revoked for server ${guild.id} — stopping active VCT`);
-                    await stopTranslation(guild.id, client);
-                    continue;
+                    const { getMonthlyUsageState } = require('./utils/vctQuota');
+                    const quota = getMonthlyUsageState(vctSettings);
+                    if (quota.remainingMinutes <= 0) {
+                        logger.warn(`[PeriodicCheck] ⏱️ Free 30-min/30-day limit reached for server ${guild.id} — stopping active VCT`);
+                        await stopTranslation(guild.id, client);
+                        continue;
+                    }
                 }
 
                 logger.info('[PeriodicCheck] ✅ VCT active - keeping voice connection alive', { guildId: guild.id });

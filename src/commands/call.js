@@ -2,23 +2,7 @@ const { SlashCommandBuilder, EmbedBuilder, MessageFlags } = require('discord.js'
 const VoiceCallTranslation = require('../models/VoiceCallTranslation');
 const voiceCallTranslationService = require('../services/voiceCallTranslationService');
 const Server = require('../models/Server');
-
-const FREE_DAILY_LIMIT_MINUTES = 60;
-const WARNING_MINUTES = 50;
-
-function getTodayUTC() {
-    const now = new Date();
-    return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}-${String(now.getUTCDate()).padStart(2, '0')}`;
-}
-
-function resetIfNeeded(settings) {
-    const today = getTodayUTC();
-    if (settings.dailyUsageDate !== today) {
-        settings.dailyMinutesUsed = 0;
-        settings.dailyUsageDate = today;
-    }
-    return settings;
-}
+const { ensureResetIfExpired, FREE_MONTHLY_LIMIT_MINUTES } = require('../utils/vctQuota');
 
 module.exports = {
     data: new SlashCommandBuilder()
@@ -98,34 +82,35 @@ module.exports = {
 
         let settings = await VoiceCallTranslation.findOne({ guildId: guild.id });
 
+        let remainingMinutes = null;
         if (!isPremium) {
-            // Stop translation if somehow active
-            if (voiceCallTranslationService.isTranslationActive(guild.id)) {
-                await voiceCallTranslationService.stopTranslation(guild.id, interaction.client).catch(() => {});
+            const quota = await ensureResetIfExpired(guild.id, settings);
+            remainingMinutes = quota.remainingMinutes;
+
+            if (remainingMinutes <= 0) {
+                if (voiceCallTranslationService.isTranslationActive(guild.id)) {
+                    await voiceCallTranslationService.stopTranslation(guild.id, interaction.client).catch(() => {});
+                }
+
+                const resetUnix = quota.resetAt ? Math.floor(quota.resetAt.getTime() / 1000) : null;
+                const resetLine = resetUnix ? `<t:${resetUnix}:D> (<t:${resetUnix}:R>)` : 'in 30 days';
+
+                const embed = new EmbedBuilder()
+                    .setColor(0xF59E0B)
+                    .setTitle('⏱️ Free Monthly Limit Reached')
+                    .setDescription(
+                        `This server has used all **${FREE_MONTHLY_LIMIT_MINUTES} free minutes** for the current 30-day cycle.\n\n` +
+                        `🔄 **Resets:** ${resetLine}\n\n` +
+                        `✨ **Upgrade to Premium** for unlimited voice call translation:\n` +
+                        `• [Upgrade on Dashboard](https://airtranslator.brevios.com/dashboard/premium)\n` +
+                        `• [Gumroad Checkout](${process.env.GUMROAD_URL || 'https://brevios.gumroad.com/l/airtranslator'}?wanted=true)`
+                    )
+                    .setFooter({ text: 'Air Translator • 30 min / 30 days Free Plan' })
+                    .setTimestamp();
+
+                await interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
+                return;
             }
-
-            const hadSetup = settings && settings.voiceChannelId && settings.targetLanguage;
-            const embed = new EmbedBuilder()
-                .setColor(0xF59E0B)
-                .setTitle('👑 Premium Feature: Voice Call Translation')
-                .setDescription(
-                    hadSetup
-                        ? `Voice Call Translation is an **exclusive Premium feature**.\n\n` +
-                          `⚠️ **Access Paused**: Voice call translation is configured for this server, but this server is currently on the **Free tier** (or its Premium / Extended subscription has expired).\n\n` +
-                          `✨ **Upgrade to Premium** to unlock unlimited, real-time voice call translation across all Gemini Live AI models:\n` +
-                          `• [Upgrade to Premium on Gumroad](${process.env.GUMROAD_URL || 'https://brevios.gumroad.com/l/airtranslator'}?wanted=true)\n` +
-                          `• Instant automated activation upon upgrade`
-                        : `Voice Call Translation is an **exclusive Premium feature**.\n\n` +
-                          `Translate live voice calls in real-time with Google Gemini Live audio-to-audio AI.\n\n` +
-                          `✨ **Upgrade to Premium** to unlock access:\n` +
-                          `• [Upgrade to Premium on Gumroad](${process.env.GUMROAD_URL || 'https://brevios.gumroad.com/l/airtranslator'}?wanted=true)\n` +
-                          `• Unlimited voice translation & all Gemini Live models included`
-                )
-                .setFooter({ text: 'Air Translator • Premium Required' })
-                .setTimestamp();
-
-            await interaction.reply({ embeds: [embed], flags: MessageFlags.Ephemeral });
-            return;
         }
 
         if (!settings || !settings.enabled) {
@@ -193,9 +178,6 @@ module.exports = {
 
         await interaction.deferReply();
 
-        // Premium servers have unlimited voice translation
-        const remainingMinutes = null;
-
         const sourceLang = settings.sourceLanguage === 'auto' ? 'Auto-Detect' : settings.sourceLanguage;
         const targetLang = settings.targetLanguage;
 
@@ -206,7 +188,7 @@ module.exports = {
             `🔊 Voice: \`${settings.voice || 'Aoede'}\``;
 
         if (remainingMinutes !== null) {
-            description += `\n\n⏱️ Free minutes remaining today: **${remainingMinutes} min**`;
+            description += `\n\n⏱️ Free minutes remaining (30-day cycle): **${remainingMinutes} / ${FREE_MONTHLY_LIMIT_MINUTES} min**`;
         }
 
         const embed = new EmbedBuilder()

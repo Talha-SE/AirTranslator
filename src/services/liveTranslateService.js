@@ -42,6 +42,7 @@ const { Readable, PassThrough } = require('stream');
 const { EmbedBuilder } = require('discord.js');
 const Server = require('../models/Server');
 const VoiceCallTranslation = require('../models/VoiceCallTranslation');
+const { ensureResetIfExpired, recordMonthlyUsage, FREE_MONTHLY_LIMIT_MINUTES } = require('../utils/vctQuota');
 
 // Optional native Opus decoder (falls back to prism-media pure JS)
 let OpusDecoderClass = null;
@@ -1235,14 +1236,20 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
     const isExpired = serverDoc?.monetization?.exemptUntil && new Date(serverDoc.monetization.exemptUntil).getTime() < Date.now();
     const isPremium = isExempt && !isExpired;
 
+    let effectiveRemainingMinutes = null;
     if (!isPremium) {
-      log.warn(`🚫 Live Translate blocked: Server ${guildId} is not Premium (isExempt=${isExempt}, isExpired=${!!isExpired})`);
-      return {
-        success: false,
-        error: isExpired
-          ? 'Voice Call Translation is paused because this server’s Premium subscription has expired. Please renew on Gumroad.'
-          : 'Voice Call Translation is an exclusive Premium feature. Please upgrade your server to use this feature.'
-      };
+      const vctDoc = await VoiceCallTranslation.findOne({ guildId }).lean();
+      const quota = await ensureResetIfExpired(guildId, vctDoc);
+      if (quota.remainingMinutes <= 0) {
+        const resetLabel = quota.resetAt ? quota.resetAt.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : 'next cycle';
+        log.warn(`🚫 Live Translate blocked: Server ${guildId} reached free ${FREE_MONTHLY_LIMIT_MINUTES}-min/30-day limit (resets ${resetLabel})`);
+        return {
+          success: false,
+          error: `Free server limit (${FREE_MONTHLY_LIMIT_MINUTES} min / 30 days) reached. Resets on ${resetLabel}, or upgrade to Premium for unlimited voice translation.`
+        };
+      }
+      effectiveRemainingMinutes = remainingMinutes !== null ? Math.min(remainingMinutes, quota.remainingMinutes) : quota.remainingMinutes;
+      log.info(`⏱️ Free server quota: ${effectiveRemainingMinutes}/${FREE_MONTHLY_LIMIT_MINUTES} min remaining this 30-day cycle`);
     }
 
     const guild = await client.guilds.fetch(guildId);
@@ -1313,7 +1320,7 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
       streamingBuffer: Buffer.alloc(0),
       totalAudioSent: 0,
       totalAudioReceived: 0,
-      remainingMinutes,
+      remainingMinutes: effectiveRemainingMinutes,
       sessionTimeout: null,
       keepAliveInterval: null,
       freeUsageAutoStopTimer: null,
@@ -1390,12 +1397,20 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
       await stopTranslation(guildId, client);
     }, SESSION_MAX_DURATION_MS);
 
-    // ---- Free daily limit auto-stop (mirrors other models) ----
-    if (remainingMinutes !== null && remainingMinutes > 0) {
+    // ---- Free monthly limit auto-stop ----
+    if (effectiveRemainingMinutes !== null && effectiveRemainingMinutes > 0) {
       state.freeUsageAutoStopTimer = setTimeout(async () => {
-        log.warn(`⏰ Free usage limit reached (${remainingMinutes} min) — auto-stopping Live Translate`);
+        log.warn(`⏰ Free usage limit reached (${effectiveRemainingMinutes} min) — auto-stopping Live Translate`);
+        try {
+          const ch = client?.guilds?.cache?.get(guildId)?.channels?.cache?.get(state.voiceChannelId);
+          if (ch?.isTextBased?.()) {
+            await ch.send({
+              content: `⏰ **Free Monthly Limit Reached (${FREE_MONTHLY_LIMIT_MINUTES} min / 30 days)** — Voice Call Translation has been stopped. Upgrade to Premium at https://airtranslator.brevios.com/dashboard/premium for unlimited access.`
+            }).catch(() => {});
+          }
+        } catch (_) {}
         await stopTranslation(guildId, client);
-      }, remainingMinutes * 60 * 1000);
+      }, effectiveRemainingMinutes * 60 * 1000);
     }
 
     // ---- Voice connection recovery ----
@@ -1544,7 +1559,7 @@ async function stopTranslation(guildId, client) {
     state.translatedChunksSize = 0;
     state.streamingBuffer = Buffer.alloc(0);
 
-    if (state.remainingMinutes !== null) await recordDailyUsage(guildId, elapsedMinutes);
+    if (state.remainingMinutes !== null) await recordMonthlyUsage(guildId, elapsedMinutes);
 
     await VoiceCallTranslation.findOneAndUpdate(
       { guildId },

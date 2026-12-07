@@ -41,6 +41,7 @@ const { Readable, Transform, PassThrough } = require('stream');
 const { EmbedBuilder } = require('discord.js');
 const Server = require('../models/Server');
 const VoiceCallTranslation = require('../models/VoiceCallTranslation');
+const { ensureResetIfExpired, recordMonthlyUsage, FREE_MONTHLY_LIMIT_MINUTES } = require('../utils/vctQuota');
 const { SampleRate: SampleRateStream } = require('libsamplerate');
 // gemini-3.5-live-translate-preview runs through its own direct-stream service
 // (liveTranslateService.js) — the turn-based models below are completely untouched.
@@ -160,8 +161,8 @@ const VOICE_RECONNECT_MAX_ATTEMPTS = 3;
 /** Session timeout: 6 hours */
 const SESSION_MAX_DURATION_MS = 6 * 60 * 60 * 1000;
 
-/** Free daily VCT limit for non-premium servers (minutes) */
-const FREE_DAILY_LIMIT_MINUTES = 60;
+/** Free monthly VCT limit for non-premium servers (minutes per 30 days) */
+const FREE_DAILY_LIMIT_MINUTES = FREE_MONTHLY_LIMIT_MINUTES;
 
 /** Minimum playback buffer in seconds (300ms — play as soon as translation arrives) */
 const MIN_PLAYBACK_BUFFER_SECONDS = 0.3;
@@ -500,14 +501,20 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
     const isExpired = serverDoc?.monetization?.exemptUntil && new Date(serverDoc.monetization.exemptUntil).getTime() < Date.now();
     const isPremium = isExempt && !isExpired;
 
+    let effectiveRemainingMinutes = null;
     if (!isPremium) {
-      log.warn(`🚫 Voice translation blocked: Server ${guildId} is not Premium (isExempt=${isExempt}, isExpired=${!!isExpired})`);
-      return {
-        success: false,
-        error: isExpired
-          ? 'Voice Call Translation is paused because this server’s Premium subscription has expired. Please renew on Gumroad.'
-          : 'Voice Call Translation is an exclusive Premium feature. Please upgrade your server to use this feature.'
-      };
+      const vctDoc = await VoiceCallTranslation.findOne({ guildId }).lean();
+      const quota = await ensureResetIfExpired(guildId, vctDoc);
+      if (quota.remainingMinutes <= 0) {
+        const resetLabel = quota.resetAt ? quota.resetAt.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : 'next cycle';
+        log.warn(`🚫 Voice translation blocked: Server ${guildId} reached free ${FREE_MONTHLY_LIMIT_MINUTES}-min/30-day limit (resets ${resetLabel})`);
+        return {
+          success: false,
+          error: `Free server limit (${FREE_MONTHLY_LIMIT_MINUTES} min / 30 days) reached. Resets on ${resetLabel}, or upgrade to Premium for unlimited voice translation.`
+        };
+      }
+      effectiveRemainingMinutes = remainingMinutes !== null ? Math.min(remainingMinutes, quota.remainingMinutes) : quota.remainingMinutes;
+      log.info(`⏱️ Free server quota: ${effectiveRemainingMinutes}/${FREE_MONTHLY_LIMIT_MINUTES} min remaining this 30-day cycle`);
     }
 
     const guild = await client.guilds.fetch(guildId);
@@ -606,7 +613,7 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
       /** Map of userId → recovery attempt count */
       recoveryAttempts: new Map(),
       /** Free usage tracking for non-premium servers */
-      remainingMinutes,
+      remainingMinutes: effectiveRemainingMinutes,
       freeUsageAutoStopTimer: null,
       freeUsageWarningTimer: null,
       /** Counter for gating verbose per-message Gemini debug logs (prevents log flooding) */
@@ -698,19 +705,18 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
     }, SESSION_MAX_DURATION_MS);
 
     // Free usage timers for non-premium servers
-    if (remainingMinutes !== null && remainingMinutes > 0) {
+    if (effectiveRemainingMinutes !== null && effectiveRemainingMinutes > 0) {
       const ONE_MINUTE_MS = 60 * 1000;
-      const WARNING_THRESHOLD = 10;
+      const WARNING_THRESHOLD = 5;
 
-      // Warning timer — 10 minutes before limit (or immediately if < 10 min remaining)
-      const warningDelay = remainingMinutes > WARNING_THRESHOLD
-        ? (remainingMinutes - WARNING_THRESHOLD) * ONE_MINUTE_MS
+      // Warning timer — 5 minutes before limit (or immediately if <= 5 min remaining)
+      const warningDelay = effectiveRemainingMinutes > WARNING_THRESHOLD
+        ? (effectiveRemainingMinutes - WARNING_THRESHOLD) * ONE_MINUTE_MS
         : 0;
 
       if (warningDelay === 0) {
-        // Less than 10 min remaining — send warning immediately
         setTimeout(() => {
-          sendFreeUsageWarning(guildId, client, remainingMinutes);
+          sendFreeUsageWarning(guildId, client, effectiveRemainingMinutes);
         }, 5000);
       } else {
         state.freeUsageWarningTimer = setTimeout(() => {
@@ -720,16 +726,16 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
 
       // Auto-stop timer — when free minutes run out
       state.freeUsageAutoStopTimer = setTimeout(async () => {
-        log.warn(`⏰ Free usage limit reached (${remainingMinutes} min) — auto-stopping translation`);
+        log.warn(`⏰ Free usage limit reached (${effectiveRemainingMinutes} min) — auto-stopping translation`);
         const channel = client.guilds.cache.get(guildId)?.channels.cache.get(state.voiceChannelId);
         if (channel) {
           const limitEmbed = new EmbedBuilder()
             .setColor(0xFF4444)
-            .setTitle('⏰ Free Limit Reached')
+            .setTitle('⏰ Free Monthly Limit Reached')
             .setDescription(
               `Voice Call Translation has been **automatically stopped**.\n\n` +
-              `You've used all **${FREE_DAILY_LIMIT_MINUTES} free minutes** for today.\n` +
-              `Come back tomorrow or [go premium](${process.env.GUMROAD_URL || 'https://brevios.gumroad.com/l/airtranslator'}) for unlimited access.`
+              `This server has used all **${FREE_MONTHLY_LIMIT_MINUTES} free minutes** for this 30-day cycle.\n` +
+              `Upgrade to Premium at https://airtranslator.brevios.com/dashboard/premium for unlimited access.`
             )
             .setTimestamp();
           try {
@@ -737,7 +743,7 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
           } catch (e) { /* ignore send errors */ }
         }
         await stopTranslation(guildId, client);
-      }, remainingMinutes * ONE_MINUTE_MS);
+      }, effectiveRemainingMinutes * ONE_MINUTE_MS);
     }
 
     // Handle connection state changes with detailed logging
@@ -1833,11 +1839,11 @@ async function stopTranslation(guildId, client) {
       state.freeUsageWarningTimer = null;
     }
 
-    // Record daily usage for free servers
+    // Record monthly usage for free servers
     if (state.remainingMinutes !== null && state.startTime) {
       const elapsedMs = Date.now() - state.startTime;
       const elapsedMinutes = Math.max(1, Math.ceil(elapsedMs / 60000));
-      await recordDailyUsage(guildId, elapsedMinutes);
+      await recordMonthlyUsage(guildId, elapsedMinutes);
     }
 
     // Clear activity check interval
