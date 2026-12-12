@@ -124,6 +124,29 @@ function toBcp47(langCode) {
   return BCP47_OVERRIDES[langCode] || langCode;
 }
 
+function toDisplayLanguageName(langCode) {
+  if (!langCode) return 'English';
+  const bcp = toBcp47(langCode);
+  try {
+    const name = new Intl.DisplayNames(['en'], { type: 'language' }).of(bcp);
+    if (name) return name;
+  } catch (_) {}
+  return String(langCode);
+}
+
+function buildBidirectionalSystemInstruction(lang1Code, lang2Code) {
+  const lang1 = toDisplayLanguageName(lang1Code);
+  const lang2 = toDisplayLanguageName(lang2Code);
+  return [
+    `You are a real-time bidirectional voice translator between ${lang1} and ${lang2}.`,
+    `Auto-detect the spoken language:`,
+    `- If the user speaks ${lang1}, translate it into ${lang2}.`,
+    `- If the user speaks ${lang2}, translate it into ${lang1}.`,
+    `- If the user speaks any other language, stay completely silent and output nothing.`,
+    `Output only the translated speech.`
+  ].join('\n');
+}
+
 // ==============================
 // Cached GoogleGenAI client
 // ==============================
@@ -857,19 +880,21 @@ async function createSessionInstance(state, targetLangCode, sessionLabel, isBidi
   const log = getLogger(state.guildId);
   const genAI = getGenAIClient();
 
-  const translationConfig = {
-    targetLanguageCode: toBcp47(targetLangCode),
-  };
-  if (isBidirectional) {
-    translationConfig.echoTargetLanguage = false;
-  }
-
   const config = {
     responseModalities: ['AUDIO'],
     inputAudioTranscription: {},
     outputAudioTranscription: {},
-    translationConfig,
   };
+
+  if (isBidirectional) {
+    config.systemInstruction = {
+      parts: [{ text: buildBidirectionalSystemInstruction(state.sourceLanguage, state.targetLanguage) }],
+    };
+  } else {
+    config.translationConfig = {
+      targetLanguageCode: toBcp47(targetLangCode),
+    };
+  }
 
   let sessionRef = null;
   const session = await genAI.live.connect({
@@ -877,7 +902,11 @@ async function createSessionInstance(state, targetLangCode, sessionLabel, isBidi
     config,
     callbacks: {
       onopen: () => {
-        log.success(`✅ Gemini Live Translate session [${sessionLabel}] connected → output: ${targetLangCode}${isBidirectional ? ' (auto-switch active)' : ''}`);
+        log.success(
+          isBidirectional
+            ? `✅ Gemini Live Translate session [${sessionLabel}] connected ↔ ${state.sourceLanguage} ⇄ ${state.targetLanguage} (single-session systemInstruction)`
+            : `✅ Gemini Live Translate session [${sessionLabel}] connected → output: ${targetLangCode}`
+        );
       },
       onmessage: (message) => {
         try {
@@ -956,10 +985,11 @@ async function createSessionInstance(state, targetLangCode, sessionLabel, isBidi
 async function connectTranslateSession(state) {
   const log = getLogger(state.guildId);
   const isBidirectional = Boolean(state.sourceLanguage && state.sourceLanguage !== 'auto' && state.sourceLanguage !== state.targetLanguage);
+  const activeModel = state.modelId || LIVE_TRANSLATE_4_MODEL_ID;
 
-  log.info(`🔌 Opening DIRECT Gemini Live Translate ${isBidirectional ? 'DUAL-AI bidirectional sessions' : 'session'} (${LIVE_TRANSLATE_MODEL_ID})...`);
+  log.info(`🔌 Opening DIRECT Gemini Live Translate ${isBidirectional ? 'single-session bidirectional' : 'session'} (${activeModel})...`);
 
-  // Close existing sessions and destroy arbiter if reconnecting
+  // Close existing sessions and destroy any prior arbiter if reconnecting
   if (state.arbiter) {
     try { state.arbiter.destroy(); } catch (e) { /* ignore */ }
     state.arbiter = null;
@@ -972,28 +1002,20 @@ async function connectTranslateSession(state) {
     state.sessions = [];
   }
 
+  state.arbiter = null;
+  const session1 = await createSessionInstance(state, state.targetLanguage, 'AI-1', isBidirectional);
+  state.session = session1;
+  state.session1 = session1;
+  state.session2 = null;
+  state.sessions = [session1];
+
   if (isBidirectional) {
-    state.arbiter = new TurnArbiter(state, state.targetLanguage, state.sourceLanguage);
-    const session1 = await createSessionInstance(state, state.targetLanguage, 'AI-1', true);
-    const session2 = await createSessionInstance(state, state.sourceLanguage, 'AI-2', true);
-    state.session = session1;
-    state.session1 = session1;
-    state.session2 = session2;
-    state.sessions = [session1, session2];
-    log.success(`✅ Live Translate DUAL-AI sessions established ↔ ${state.sourceLanguage} (AI-2) & ${state.targetLanguage} (AI-1) [Instant Auto-Switch with Turn Arbiter]`);
-    state.isReconnecting = false;
-    return session1;
+    log.success(`✅ Live Translate single-session bidirectional established ↔ ${state.sourceLanguage} ⇄ ${state.targetLanguage} (auto-detected by model)`);
   } else {
-    state.arbiter = null;
-    const session1 = await createSessionInstance(state, state.targetLanguage, 'AI-1', false);
-    state.session = session1;
-    state.session1 = session1;
-    state.session2 = null;
-    state.sessions = [session1];
     log.success(`✅ Live Translate session established → output: ${state.targetLanguage} (source auto-detected by model)`);
-    state.isReconnecting = false;
-    return session1;
   }
+  state.isReconnecting = false;
+  return session1;
 }
 
 async function reconnectTranslateSession(state) {
@@ -1263,7 +1285,7 @@ async function startTranslation(guildId, voiceChannelId, sourceLanguage, targetL
     const isBidi = Boolean(sourceLanguage && sourceLanguage !== 'auto' && sourceLanguage !== targetLanguage);
     log.info(`🎤 Starting LIVE TRANSLATE (direct stream) in "${voiceChannel.name}"...`);
     if (isBidi) {
-      log.info(`🌐 Bidirectional Auto-Switch: ${sourceLanguage} ⇄ ${targetLanguage} (Dual-AI sessions, echoTargetLanguage: false)`);
+      log.info(`🌐 Bidirectional Auto-Detect: ${sourceLanguage} ⇄ ${targetLanguage} (single session via systemInstruction)`);
     } else {
       log.info(`🌐 Output language: ${targetLanguage} — source auto-detected by the model (no VAD, no instructions)`);
     }
